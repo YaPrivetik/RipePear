@@ -232,6 +232,14 @@ impl AppConfig {
             api_obj.insert("hasSecret".to_string(), serde_json::Value::Bool(has_secret));
             api_obj.remove("secret");
         }
+        if let Some(mcp_obj) = copy.plugins.get_mut("mcp-server").and_then(|v| v.as_object_mut()) {
+            let has_secret = mcp_obj
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            mcp_obj.insert("hasSecret".to_string(), serde_json::Value::Bool(has_secret));
+            mcp_obj.remove("secret");
+        }
         if let Some(scrob_obj) = copy.plugins.get_mut("scrobbler").and_then(|v| v.as_object_mut())
             && let Some(scrobblers) = scrob_obj.get_mut("scrobblers").and_then(|v| v.as_object_mut())
         {
@@ -312,25 +320,84 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn default_config_dir() -> PathBuf {
-        if let Some(env_os) = std::env::var_os("PEAR_CONFIG_DIR") {
-            let env_str = env_os.to_string_lossy();
-            let trimmed = env_str.trim();
-            let unquoted = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .map(str::trim)
-                .unwrap_or(trimmed);
-            if !unquoted.is_empty() {
-                return PathBuf::from(unquoted);
+        for var in ["RIPEPEAR_CONFIG_DIR", "PEAR_CONFIG_DIR"] {
+            if let Some(env_os) = std::env::var_os(var) {
+                let env_str = env_os.to_string_lossy();
+                let trimmed = env_str.trim();
+                let unquoted = trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(str::trim)
+                    .unwrap_or(trimmed);
+                if !unquoted.is_empty() {
+                    return PathBuf::from(unquoted);
+                }
             }
         }
+        ProjectDirs::from("com.github.yaprivetik", "RipePear", "RipePear")
+            .map(|d| d.config_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".ripepear"))
+    }
+
+    pub fn legacy_pear_config_dir() -> Option<PathBuf> {
         ProjectDirs::from("com.github.pear-devs", "pear-devs", "pear-desktop-rs")
             .map(|d| d.config_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".pear-desktop-rs"))
+    }
+
+    fn copy_dir_best_effort(src: &Path, dst: &Path) {
+        let Ok(entries) = fs::read_dir(src) else {
+            return;
+        };
+        let _ = fs::create_dir_all(dst);
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    Self::copy_dir_best_effort(&src_path, &dst_path);
+                } else if meta.is_file() && !dst_path.exists() {
+                    let _ = fs::copy(&src_path, &dst_path);
+                }
+            }
+        }
+    }
+
+    /// Performs a one-time best-effort copy from legacy `pear-desktop-rs` config storage.
+    pub fn migrate_legacy_config_dir(legacy_dir: &Path, target_dir: &Path) {
+        if legacy_dir == target_dir {
+            return;
+        }
+        let target_cfg = target_dir.join("config.json");
+        let legacy_cfg = legacy_dir.join("config.json");
+        if target_cfg.exists() || !legacy_cfg.exists() {
+            return;
+        }
+        if fs::create_dir_all(target_dir).is_err() {
+            return;
+        }
+        let _ = fs::copy(&legacy_cfg, &target_cfg);
+        let legacy_history = legacy_dir.join("history.json");
+        let target_history = target_dir.join("history.json");
+        if legacy_history.exists() && !target_history.exists() {
+            let _ = fs::copy(&legacy_history, &target_history);
+        }
+        let legacy_wv = legacy_dir.join("webview");
+        let target_wv = target_dir.join("webview");
+        if legacy_wv.is_dir() && !target_wv.exists() {
+            Self::copy_dir_best_effort(&legacy_wv, &target_wv);
+        }
     }
 
     pub fn load_default() -> Self {
-        Self::load_from_dir(Self::default_config_dir())
+        let target = Self::default_config_dir();
+        let has_override = std::env::var_os("RIPEPEAR_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("PEAR_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+        if !has_override
+            && let Some(legacy) = Self::legacy_pear_config_dir()
+        {
+            Self::migrate_legacy_config_dir(&legacy, &target);
+        }
+        Self::load_from_dir(target)
     }
 
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Self {
@@ -466,6 +533,17 @@ impl ConfigStore {
         let cfg = self.get();
         let mut out = Vec::new();
         for theme_path in cfg.options.themes {
+            if let Some(builtin_id) = theme_path.strip_prefix("builtin:") {
+                if let Some(bt) = crate::themes::find_builtin(builtin_id) {
+                    out.push(ThemeCss {
+                        path: theme_path,
+                        css: bt.css.to_string(),
+                    });
+                } else {
+                    warn!("Rejected unknown builtin theme: {}", theme_path);
+                }
+                continue;
+            }
             let path = Path::new(&theme_path);
             let is_css = path
                 .extension()
@@ -673,6 +751,25 @@ mod tests {
     }
 
     #[test]
+    fn builtin_theme_persists_across_reload_without_defaulting_to_daylight() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::load_from_dir(tmp.path());
+        store.update(|c| {
+            c.options.themes = vec!["builtin:vinyl-amber".to_string()];
+        });
+        let reloaded = ConfigStore::load_from_dir(tmp.path());
+        assert_eq!(
+            reloaded.get().options.themes,
+            vec!["builtin:vinyl-amber".to_string()]
+        );
+        let loaded = reloaded.load_theme_css();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].path, "builtin:vinyl-amber");
+        assert!(loaded[0].css.contains("Warm Vinyl"));
+        assert!(!loaded[0].css.contains("Daylight Paper"));
+    }
+
+    #[test]
     fn concurrent_updates_preserve_valid_config_json() {
         let tmp = TempDir::new().unwrap();
         let store = ConfigStore::load_from_dir(tmp.path());
@@ -700,6 +797,7 @@ mod tests {
     fn sanitized_for_frontend_strips_backend_secrets() {
         let mut cfg = AppConfig::default();
         cfg.merge_plugin_patch("api-server", &serde_json::json!({ "enabled": true, "secret": "super-secret" }));
+        cfg.merge_plugin_patch("mcp-server", &serde_json::json!({ "enabled": true, "secret": "super-mcp-secret" }));
         cfg.merge_plugin_patch("scrobbler", &serde_json::json!({
             "scrobblers": {
                 "lastfm": { "secret": "lfm-secret", "sessionKey": "lfm-sk", "token": "lfm-tok" },
@@ -708,10 +806,40 @@ mod tests {
         }));
         let san = cfg.sanitized_for_frontend();
         assert!(san.plugins["api-server"].get("secret").is_none());
+        assert!(san.plugins["mcp-server"].get("secret").is_none());
+        assert_eq!(san.plugins["mcp-server"]["hasSecret"], true);
         assert_eq!(san.plugins["scrobbler"]["scrobblers"]["lastfm"]["secret"], "");
         assert_eq!(san.plugins["scrobbler"]["scrobblers"]["lastfm"]["hasSecret"], true);
         assert_eq!(san.plugins["scrobbler"]["scrobblers"]["lastfm"]["sessionKey"], "");
         assert_eq!(san.plugins["scrobbler"]["scrobblers"]["listenbrainz"]["token"], "");
         assert_eq!(san.plugins["scrobbler"]["scrobblers"]["listenbrainz"]["hasToken"], true);
+    }
+
+    #[test]
+    fn migrates_legacy_config_and_history_when_target_empty() {
+        let legacy = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        fs::write(legacy.path().join("config.json"), r#"{"url":"https://music.youtube.com/library"}"#).unwrap();
+        fs::write(legacy.path().join("history.json"), r#"[{"title":"A"}]"#).unwrap();
+        let wv_sub = legacy.path().join("webview").join("Default");
+        fs::create_dir_all(&wv_sub).unwrap();
+        fs::write(wv_sub.join("Cookies"), b"cookie-bytes").unwrap();
+
+        ConfigStore::migrate_legacy_config_dir(legacy.path(), target.path());
+
+        assert!(target.path().join("config.json").exists());
+        assert!(target.path().join("history.json").exists());
+        assert_eq!(
+            fs::read(target.path().join("webview").join("Default").join("Cookies")).unwrap(),
+            b"cookie-bytes"
+        );
+        let cfg_raw = fs::read_to_string(target.path().join("config.json")).unwrap();
+        assert!(cfg_raw.contains("/library"));
+
+        // Existing target config must never be overwritten
+        fs::write(target.path().join("config.json"), r#"{"url":"https://music.youtube.com/explore"}"#).unwrap();
+        ConfigStore::migrate_legacy_config_dir(legacy.path(), target.path());
+        let kept = fs::read_to_string(target.path().join("config.json")).unwrap();
+        assert!(kept.contains("/explore"));
     }
 }

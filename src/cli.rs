@@ -10,6 +10,9 @@ pub struct CliArgs {
     pub smoke_test: bool,
     pub smoke_timeout_secs: u64,
     pub api_only: bool,
+    pub mcp_stdio: bool,
+    pub mcp_url: Option<String>,
+    pub mcp_token: Option<String>,
 }
 
 impl Default for CliArgs {
@@ -23,6 +26,9 @@ impl Default for CliArgs {
             smoke_test: false,
             smoke_timeout_secs: 25,
             api_only: false,
+            mcp_stdio: false,
+            mcp_url: None,
+            mcp_token: None,
         }
     }
 }
@@ -45,6 +51,19 @@ impl CliArgs {
                 "--devtools" => args.devtools = true,
                 "--smoke-test" => args.smoke_test = true,
                 "--api-only" => args.api_only = true,
+                "--mcp-stdio" => args.mcp_stdio = true,
+                "--mcp-url" => {
+                    let val = it
+                        .next()
+                        .ok_or_else(|| "--mcp-url requires a URL".to_string())?;
+                    args.mcp_url = Some(val.to_string_lossy().into_owned());
+                }
+                "--mcp-token" => {
+                    let val = it
+                        .next()
+                        .ok_or_else(|| "--mcp-token requires a bearer token".to_string())?;
+                    args.mcp_token = Some(val.to_string_lossy().into_owned());
+                }
                 "--url" => {
                     let val = it.next().ok_or_else(|| "--url requires a value".to_string())?;
                     args.url = Some(val.to_string_lossy().into_owned());
@@ -89,17 +108,22 @@ impl CliArgs {
     }
 
     pub fn help_text() -> &'static str {
-        "Pear Desktop (Rust)\n\
-Usage: pear-desktop-rs [OPTIONS] [URL]\n\n\
-Options:\n\
-  --url <URL>               Open specific YouTube Music or test URL\n\
-  --config-dir <PATH>       Override config & webview storage directory\n\
-  --devtools                Open WebView DevTools on startup\n\
-  --smoke-test              Run automated WebView2/IPC/plugin smoke test and exit\n\
-  --smoke-timeout <SECS>    Smoke test timeout in seconds (default: 25)\n\
-  --api-only                Run headless backend/API server without GUI window\n\
-  -v, --version             Print version\n\
-  -h, --help                Print help\n"
+        concat!(
+            "RipePear\n",
+            "Usage: ripepear [OPTIONS] [URL]\n\n",
+            "Options:\n",
+            "  --url <URL>               Open specific YouTube Music or test URL\n",
+            "  --config-dir <PATH>       Override config & webview storage directory\n",
+            "  --devtools                Open WebView DevTools on startup\n",
+            "  --smoke-test              Run automated WebView2/IPC/plugin smoke test and exit\n",
+            "  --smoke-timeout <SECS>    Smoke test timeout in seconds (default: 25)\n",
+            "  --api-only                Run headless backend/API server without GUI window\n",
+            "  --mcp-stdio               Run MCP JSON-RPC stdio bridge to a running RipePear instance\n",
+            "  --mcp-url <URL>           Override MCP HTTP endpoint URL for --mcp-stdio\n",
+            "  --mcp-token <TOKEN>       Override MCP Bearer token for --mcp-stdio\n",
+            "  -v, --version             Print version\n",
+            "  -h, --help                Print help\n"
+        )
     }
 }
 
@@ -110,7 +134,7 @@ mod tests {
     #[test]
     fn cli_parses_flags_and_positional_url() {
         let parsed = CliArgs::parse_from([
-            "pear-desktop-rs",
+            "ripepear",
             "--smoke-test",
             "--smoke-timeout",
             "15",
@@ -127,7 +151,27 @@ mod tests {
 
     #[test]
     fn cli_rejects_unknown_flag() {
-        let err = CliArgs::parse_from(["pear-desktop-rs", "--bogus"]).unwrap_err();
+        let err = CliArgs::parse_from(["ripepear", "--bogus"]).unwrap_err();
         assert!(err.contains("unknown flag"));
+    }
+
+    #[test]
+    fn cli_parses_mcp_flags_and_preserves_help_indentation() {
+        let parsed = CliArgs::parse_from([
+            "ripepear",
+            "--mcp-stdio",
+            "--mcp-url",
+            "http://127.0.0.1:26539/mcp",
+            "--mcp-token",
+            "secret-tok",
+        ])
+        .unwrap();
+        assert!(parsed.mcp_stdio);
+        assert_eq!(parsed.mcp_url.as_deref(), Some("http://127.0.0.1:26539/mcp"));
+        assert_eq!(parsed.mcp_token.as_deref(), Some("secret-tok"));
+        let help = CliArgs::help_text();
+        assert!(help.contains("\n  --mcp-stdio"));
+        assert!(help.contains("\n  --mcp-url <URL>"));
+        assert!(help.contains("\n  --mcp-token <TOKEN>"));
     }
 }

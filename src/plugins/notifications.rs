@@ -23,7 +23,7 @@ fn ensure_windows_aumid_registered() {
         };
         use windows::core::PCWSTR;
 
-        let subkey: Vec<u16> = OsStr::new(r"Software\Classes\AppUserModelId\PearDesktopRs")
+        let subkey: Vec<u16> = OsStr::new(r"Software\Classes\AppUserModelId\RipePear")
             .encode_wide()
             .chain(Some(0))
             .collect();
@@ -46,7 +46,7 @@ fn ensure_windows_aumid_registered() {
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
-            let val_data: Vec<u16> = OsStr::new("Pear Desktop")
+            let val_data: Vec<u16> = OsStr::new("RipePear")
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
@@ -186,7 +186,7 @@ async fn download_cover_to_temp(
     if buf.is_empty() {
         return None;
     }
-    let dir = std::env::temp_dir().join("pear-desktop-rs");
+    let dir = std::env::temp_dir().join("ripepear");
     let path = dir.join("toast-cover.jpg");
     let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(&dir)?;
@@ -233,7 +233,7 @@ fn show_native_windows_toast(
     );
     let _ = toast.Activated(&handler);
 
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("PearDesktopRs"))
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RipePear"))
         .map_err(|e| format!("CreateToastNotifierWithId failed: {e}"))?;
     notifier
         .Show(&toast)

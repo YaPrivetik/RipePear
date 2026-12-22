@@ -318,7 +318,7 @@ pub fn start_windows_session_monitor(
     let thread = std::thread::Builder::new()
         .name("pear-session-monitor".to_string())
         .spawn(move || {
-            let class_name: Vec<u16> = OsStr::new("PearDesktopSessionMonitor")
+            let class_name: Vec<u16> = OsStr::new("RipePearSessionMonitor")
                 .encode_wide()
                 .chain(Some(0))
                 .collect();

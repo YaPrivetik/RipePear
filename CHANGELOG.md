@@ -1,6 +1,27 @@
 # Changelog
 
-All notable changes to `pear-desktop-rs` are documented in this file.
+All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented in this file.
+
+## [0.4.0] - 2026-12-22
+
+### Added
+- **Rebrand to RipePear**: Renamed crate, binary (`ripepear.exe`), library (`ripepear`), GitHub repository (`YaPrivetik/RipePear`), UI, tray, notifications, MCP server, and updater, with automatic one-time migration of legacy `pear-desktop-rs` `config.json`, `history.json`, WebView2 session, and Windows autostart entry (`PearDesktopRs` -> `RipePear`).
+- **Built-in MCP Server (`mcp-server`, opt-in)**: Added a Model Context Protocol (MCP) AI Agent Bridge supporting Streamable HTTP (`127.0.0.1:26539/mcp`, `GET /mcp/health`, `DELETE /mcp`) and a `--mcp-stdio` CLI bridge (`--mcp-url`, `--mcp-token`). Exposes 22 tools (playback, queue, search, recommendations, browse, playlists, history, lyrics, plugins), 5 live resources (`pear://state`, `pear://song/current`, `pear://queue`, `pear://history`, `pear://plugins`), and 3 prompts (`curate_playlist`, `discover_similar`, `listening_recap`), with Origin validation, optional Bearer auth on loopback (auto-enforced on non-loopback hosts), and one-click Settings copy actions.
+- **4 Built-in CSS Themes**: Added selectable built-in themes (`OLED Obsidian`, `Warm Vinyl`, `Nordic Slate`, `Daylight Paper`) under Settings -> CSS Themes, persisted across restarts.
+- **Full Russian Localization**: Localized UI, navigation, Settings modal, and all 51 plugin names/descriptions into Russian alongside English.
+- **Native Frameless PiP Mode**: Added WebView2-friendly always-on-top Picture-in-Picture mode (`SetPipMode`) with hover playback controls, seek bar, resize handles, and `Esc` exit.
+- **Native Windows Executable Icon Resource (`build.rs`)**: Embedded multi-resolution `assets/pear-icon.ico` (`16`–`256px`) directly into `ripepear.exe` via `assets/app.rc`.
+
+### Changed
+- **Minimalist Geometric App Icon**: Redesigned `assets/pear-icon.svg`, `assets/pear-icon.ico` (`16`–`256px`), `src/app/icon.rs`, and inline navbar/settings SVGs into a clean matte-obsidian squircle with a geometric ripe-pear silhouette, leaf, and negative-space play triangle.
+- **Frameless Resizable Mini-Player**: Removed OS window borders (`set_decorations(false)` with Windows 11 rounded corners), added 8 edge/corner resize handles (`DragResizeWindow` IPC), minimum window bounds, and responsive scaling.
+- **UI Polish & Adaptive Controls**: Added subtle CSS micro-animations (respecting `prefers-reduced-motion`), adaptive navbar Settings button (never collides with the search bar), and Synced Lyrics source selector (`auto`, `lrclib`, `ytmusic`) with opt-in auto-open.
+
+### Fixed
+- **Settings Modal & Overlay Scrolling**: Fixed CSS Flexbox shrinking (`flex-shrink: 0` on scrollable lists), replaced nested-scroller wheel blocking with ancestor-walking wheel handling, and added keyboard scroll navigation.
+- **Themes & Startup Persistence**: Fixed theme CSS seams and contrast against live YouTube Music styles (`html[music-web-color-migration]`, repeating background gradients, chip heights, dark navbar blur overrides) and ensured the saved theme applies cleanly on reload instead of falling back.
+- **Bottom Player-Bar Toolbar**: Anchored `#pear-player-pills` before `#volume-slider` with compact icon-only mode at 4+ pills or narrow widths, stopped click/pointer bubbling so pill clicks no longer toggle the full-screen player page, and added automatic re-attachment after exiting Mini-Player or PiP.
+- **Crossfade Volume Spike**: Frozen loudness normalization during crossfade, filtered async `volumechange` echoes, handled early `onSongChanged` prefetch with `pendingFadeIn`, and enforced a strictly monotonic fade-out curve.
 
 ## [0.3.0] - 2026-12-17
 

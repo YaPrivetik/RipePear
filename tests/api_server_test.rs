@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use futures_util::{SinkExt, StreamExt};
-use pear_desktop_rs::config::ConfigStore;
-use pear_desktop_rs::ipc::PlayerControlCommand;
-use pear_desktop_rs::plugins::api_server::{
+use ripepear::config::ConfigStore;
+use ripepear::ipc::PlayerControlCommand;
+use ripepear::plugins::api_server::{
     self, ApiServerConfig, ApiState, AuthStrategy,
 };
-use pear_desktop_rs::song_info::{MediaType, SharedPlayerState, SongInfo};
+use ripepear::song_info::{MediaType, SharedPlayerState, SongInfo};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;

@@ -3,7 +3,9 @@ use tracing::warn;
 #[cfg(windows)]
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 #[cfg(windows)]
-const VALUE_NAME: &str = "PearDesktopRs";
+const VALUE_NAME: &str = "RipePear";
+#[cfg(windows)]
+const LEGACY_VALUE_NAME: &str = "PearDesktopRs";
 
 pub fn set_start_at_login(enabled: bool) {
     #[cfg(windows)]
@@ -18,6 +20,10 @@ pub fn set_start_at_login(enabled: bool) {
 
         let subkey_w: Vec<u16> = OsStr::new(RUN_SUBKEY).encode_wide().chain(Some(0)).collect();
         let val_name_w: Vec<u16> = OsStr::new(VALUE_NAME).encode_wide().chain(Some(0)).collect();
+        let legacy_name_w: Vec<u16> = OsStr::new(LEGACY_VALUE_NAME)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let mut hkey = HKEY::default();
 
         let status = unsafe {
@@ -80,12 +86,15 @@ pub fn set_start_at_login(enabled: bool) {
                     };
                     if res.is_err() {
                         warn!("Failed to set autostart registry value: {:?}", res);
+                    } else {
+                        let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(legacy_name_w.as_ptr())) };
                     }
                 }
                 Err(e) => warn!("Failed to resolve current_exe for autostart: {}", e),
             }
         } else {
             let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name_w.as_ptr())) };
+            let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(legacy_name_w.as_ptr())) };
         }
 
         unsafe {

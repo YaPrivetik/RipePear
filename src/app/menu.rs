@@ -47,7 +47,7 @@ impl AppMenuBar {
 
         for p in registry::catalog() {
             let checked = cfg.is_plugin_enabled(p.id);
-            let item = CheckMenuItem::new(p.name, true, checked, None);
+            let item = CheckMenuItem::new(p.localized_name(lang), true, checked, None);
             actions.insert(item.id().clone(), MenuAction::TogglePlugin(p.id.to_string()));
             plugin_checks.insert(p.id.to_string(), item.clone());
             let _ = plugins_sub.append(&item);

@@ -3,8 +3,8 @@
     windows_subsystem = "windows"
 )]
 
-use pear_desktop_rs::app::window;
-use pear_desktop_rs::cli::CliArgs;
+use ripepear::app::window;
+use ripepear::cli::CliArgs;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(windows)]
@@ -36,15 +36,33 @@ fn main() {
     attach_parent_console_if_needed(&args);
 
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("pear_desktop_rs=info,warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        .unwrap_or_else(|_| EnvFilter::new("ripepear=info,warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
 
     if args.help {
         print!("{}", CliArgs::help_text());
         return;
     }
     if args.version {
-        println!("pear-desktop-rs {}", env!("CARGO_PKG_VERSION"));
+        println!("ripepear {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.mcp_stdio {
+        let store = match &args.config_dir {
+            Some(dir) => ripepear::config::ConfigStore::load_from_dir(dir),
+            None => ripepear::config::ConfigStore::load_default(),
+        };
+        let code = ripepear::plugins::mcp_server::run_stdio_bridge(
+            &store,
+            args.mcp_url.as_deref(),
+            args.mcp_token.as_deref(),
+        );
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
 

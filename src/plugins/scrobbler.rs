@@ -199,7 +199,7 @@ pub fn build_listenbrainz_payload(
             "additional_info".into(),
             serde_json::json!({
                 "duration_ms": (song.song_duration * 1000.0) as u64,
-                "media_player": "Pear Desktop (Rust)",
+                "media_player": "RipePear",
                 "origin_url": song.url,
             }),
         );

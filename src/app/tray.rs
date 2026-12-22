@@ -69,7 +69,7 @@ impl AppTray {
         match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Pear Desktop")
+            .with_tooltip("RipePear")
             .with_icon(ico)
             .build()
         {

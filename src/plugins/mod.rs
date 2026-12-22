@@ -5,6 +5,7 @@ pub mod do_not_track;
 pub mod downloader;
 pub mod integrations;
 pub mod local_history;
+pub mod mcp_server;
 pub mod notifications;
 pub mod proxy;
 pub mod registry;
@@ -31,6 +32,7 @@ use crate::plugins::discord::{DiscordClient, DiscordPluginConfig};
 use crate::plugins::downloader::DownloaderConfig;
 use crate::plugins::integrations::{LumiaStreamConfig, TunaObsConfig};
 use crate::plugins::local_history::{HistoryEntry, HistoryStore, HistoryTracker, LocalHistoryConfig};
+use crate::plugins::mcp_server::{BridgeRpcHub, McpServerConfig, McpState};
 use crate::plugins::notifications::{NotificationDispatcher, NotificationsConfig};
 use crate::plugins::scrobbler::{LastFmConfig, ScrobbleTracker, ScrobblerClient, ScrobblerConfig};
 use crate::plugins::sponsorblock::{MergedSegment, SponsorBlockClient, SponsorBlockConfig};
@@ -56,6 +58,10 @@ pub enum BackendNotification {
         message: String,
     },
     ApiServerStatus {
+        bound_addr: Option<SocketAddr>,
+        error: Option<String>,
+    },
+    McpServerStatus {
         bound_addr: Option<SocketAddr>,
         error: Option<String>,
     },
@@ -89,11 +95,14 @@ pub struct PluginRuntimeManager {
     pub http: reqwest::Client,
     pub sponsorblock: SponsorBlockClient,
     pub lyrics: LyricsClient,
+    pub bridge_rpc: Arc<BridgeRpcHub>,
     api_task: Mutex<Option<JoinHandle<()>>>,
+    mcp_task: Mutex<Option<JoinHandle<()>>>,
     loop_task: Mutex<Option<JoinHandle<()>>>,
     shutdown_tx: watch::Sender<bool>,
     config_notify: Arc<Notify>,
     api_bound_addr: Arc<Mutex<Option<SocketAddr>>>,
+    mcp_bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     window_focused: Arc<AtomicBool>,
     history: Arc<Mutex<HistoryStore>>,
     pending_lastfm_token: Mutex<Option<String>>,
@@ -133,6 +142,7 @@ impl PluginRuntimeManager {
 
         let history_path = config_store.config_dir().join("history.json");
         let history = Arc::new(Mutex::new(HistoryStore::load(history_path)));
+        let bridge_rpc = BridgeRpcHub::new(cmd_tx.clone(), force_api_server);
 
         Arc::new(Self {
             config_store,
@@ -142,11 +152,14 @@ impl PluginRuntimeManager {
             http,
             sponsorblock,
             lyrics,
+            bridge_rpc,
             api_task: Mutex::new(None),
+            mcp_task: Mutex::new(None),
             loop_task: Mutex::new(None),
             shutdown_tx,
             config_notify: Arc::new(Notify::new()),
             api_bound_addr: Arc::new(Mutex::new(None)),
+            mcp_bound_addr: Arc::new(Mutex::new(None)),
             window_focused: Arc::new(AtomicBool::new(true)),
             history,
             pending_lastfm_token: Mutex::new(None),
@@ -174,6 +187,7 @@ impl PluginRuntimeManager {
         let mgr = Arc::clone(self);
         let handle = tokio::spawn(async move {
             mgr.reconcile_api_server().await;
+            mgr.reconcile_mcp_server().await;
             mgr.run_event_loop().await;
         });
         if let Ok(mut guard) = self.loop_task.try_lock() {
@@ -193,10 +207,71 @@ impl PluginRuntimeManager {
         if let Some(api_handle) = self.api_task.lock().await.take() {
             api_handle.abort();
         }
+        if let Some(mcp_handle) = self.mcp_task.lock().await.take() {
+            mcp_handle.abort();
+        }
     }
 
     pub async fn api_addr(&self) -> Option<SocketAddr> {
         *self.api_bound_addr.lock().await
+    }
+
+    pub async fn mcp_addr(&self) -> Option<SocketAddr> {
+        *self.mcp_bound_addr.lock().await
+    }
+
+    pub async fn reconcile_mcp_server(&self) {
+        let mut task_guard = self.mcp_task.lock().await;
+        if let Some(handle) = task_guard.take() {
+            handle.abort();
+        }
+        *self.mcp_bound_addr.lock().await = None;
+
+        let cfg = self.config_store.get();
+        let mcp_cfg: McpServerConfig = cfg.plugin_config("mcp-server");
+        if !mcp_cfg.enabled {
+            self.send_notification(BackendNotification::McpServerStatus {
+                bound_addr: None,
+                error: None,
+            });
+            return;
+        }
+        let store = self.config_store.clone();
+        let _ = tokio::task::spawn_blocking(move || mcp_server::ensure_mcp_secret(&store)).await;
+        let mcp_cfg: McpServerConfig = self.config_store.get().plugin_config("mcp-server");
+
+        let state = McpState::new(
+            self.player.clone(),
+            self.config_store.clone(),
+            self.cmd_tx.clone(),
+            self.http.clone(),
+            self.lyrics.clone(),
+            Arc::clone(&self.history),
+            Arc::clone(&self.bridge_rpc),
+        );
+
+        match mcp_server::bind_listener(&mcp_cfg).await {
+            Ok((listener, addr)) => {
+                *self.mcp_bound_addr.lock().await = Some(addr);
+                self.send_notification(BackendNotification::McpServerStatus {
+                    bound_addr: Some(addr),
+                    error: None,
+                });
+                let handle = tokio::spawn(async move {
+                    if let Err(e) = mcp_server::serve_with_listener(listener, state).await {
+                        warn!("MCP server stopped: {}", e);
+                    }
+                });
+                *task_guard = Some(handle);
+            }
+            Err(e) => {
+                warn!("Failed to start MCP server: {}", e);
+                self.send_notification(BackendNotification::McpServerStatus {
+                    bound_addr: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
     }
 
     pub async fn reconcile_api_server(&self) {
@@ -274,10 +349,14 @@ impl PluginRuntimeManager {
         artist: String,
         album: Option<String>,
         duration: f64,
+        source_override: Option<String>,
     ) {
-        let cfg: SyncedLyricsConfig = self.config_store.get().plugin_config("synced-lyrics");
+        let mut cfg: SyncedLyricsConfig = self.config_store.get().plugin_config("synced-lyrics");
         if !cfg.enabled {
             return;
+        }
+        if let Some(src) = source_override.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            cfg.source = src;
         }
         match self
             .lyrics
@@ -296,6 +375,13 @@ impl PluginRuntimeManager {
             }
             Err(e) => {
                 warn!("SyncedLyrics lookup failed: {}", e);
+                self.send_notification(BackendNotification::LyricsLoaded(LyricsResult {
+                    video_id,
+                    synced: false,
+                    lines: Vec::new(),
+                    plain_lyrics: None,
+                    source: Some(format!("error:{e}")),
+                }));
             }
         }
     }
@@ -374,7 +460,7 @@ impl PluginRuntimeManager {
                     });
                 } else {
                     self.send_notification(BackendNotification::Toast {
-                        message: "Approve Pear Desktop in Last.fm, then click Complete Auth".to_string(),
+                        message: "Approve RipePear in Last.fm, then click Complete Auth".to_string(),
                         duration_ms: 4500,
                     });
                 }

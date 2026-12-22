@@ -6,13 +6,13 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
-use pear_desktop_rs::config::ConfigStore;
-use pear_desktop_rs::frontend;
-use pear_desktop_rs::plugins::integrations::{self, LumiaStreamConfig, TunaObsConfig};
-use pear_desktop_rs::plugins::scrobbler::{ScrobblerClient, ScrobblerConfig};
-use pear_desktop_rs::plugins::sponsorblock::{SponsorBlockClient, SponsorBlockConfig};
-use pear_desktop_rs::plugins::synced_lyrics::{LyricsClient, SyncedLyricsConfig};
-use pear_desktop_rs::song_info::{MediaType, SongInfo};
+use ripepear::config::ConfigStore;
+use ripepear::frontend;
+use ripepear::plugins::integrations::{self, LumiaStreamConfig, TunaObsConfig};
+use ripepear::plugins::scrobbler::{ScrobblerClient, ScrobblerConfig};
+use ripepear::plugins::sponsorblock::{SponsorBlockClient, SponsorBlockConfig};
+use ripepear::plugins::synced_lyrics::{LyricsClient, SyncedLyricsConfig};
+use ripepear::song_info::{MediaType, SongInfo};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
@@ -109,9 +109,10 @@ async fn backend_plugins_http_integrations_end_to_end() {
     assert_eq!(state.sb_hits.load(Ordering::SeqCst), 1);
 
     // 2. Synced Lyrics LRCLIB fetch + parse
-    let lyr_client = LyricsClient::new(http.clone());
+    let lyr_client = LyricsClient::with_provider_bases(http.clone(), base.clone(), base.clone());
     let lyr_cfg = SyncedLyricsConfig {
         enabled: true,
+        source: "lrclib".into(),
         api_url: base.clone(),
         ..Default::default()
     };
@@ -199,7 +200,7 @@ fn custom_css_theme_is_loaded_into_bootstrap_script() {
 
 #[tokio::test]
 async fn lastfm_oauth_token_and_session_exchange() {
-    use pear_desktop_rs::plugins::scrobbler::LastFmConfig;
+    use ripepear::plugins::scrobbler::LastFmConfig;
 
     async fn lfm_oauth_handler(Form(form): Form<HashMap<String, String>>) -> Json<serde_json::Value> {
         match form.get("method").map(String::as_str) {
@@ -234,4 +235,71 @@ async fn lastfm_oauth_token_and_session_exchange() {
 
     let sk = client.exchange_lastfm_session(&lfm, &tok).await.unwrap();
     assert_eq!(sk, "sk_live_999");
+}
+
+#[tokio::test]
+async fn synced_lyrics_multi_source_and_auto_fallback() {
+    async fn lrclib_404() -> axum::http::StatusCode {
+        axum::http::StatusCode::NOT_FOUND
+    }
+    async fn netease_search() -> Json<serde_json::Value> {
+        Json(serde_json::json!({ "result": { "songs": [{ "id": 777 }] } }))
+    }
+    async fn netease_lyric() -> Json<serde_json::Value> {
+        Json(serde_json::json!({ "lrc": { "lyric": "[00:02.00]NetEase line" } }))
+    }
+    async fn lyrics_ovh() -> Json<serde_json::Value> {
+        Json(serde_json::json!({ "lyrics": "Plain OVH lyrics text" }))
+    }
+
+    let app = Router::new()
+        .route("/api/get", get(lrclib_404))
+        .route("/api/search", get(lrclib_404))
+        .route("/api/search/get/web", get(netease_search))
+        .route("/api/song/lyric", get(netease_lyric))
+        .route("/v1/{artist}/{title}", get(lyrics_ovh));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = LyricsClient::with_provider_bases(reqwest::Client::new(), base.clone(), base.clone());
+
+    // Explicit NetEase
+    let ne_cfg = SyncedLyricsConfig {
+        enabled: true,
+        source: "netease".into(),
+        api_url: base.clone(),
+        ..Default::default()
+    };
+    let ne = client.fetch_lyrics("v1", "Track", "Band", None, 120.0, &ne_cfg).await.unwrap();
+    assert!(ne.synced);
+    assert_eq!(ne.source.as_deref(), Some("NetEase"));
+    assert_eq!(ne.lines[0].text, "NetEase line");
+
+    // Explicit Lyrics.ovh
+    let ovh_cfg = SyncedLyricsConfig {
+        enabled: true,
+        source: "lyrics_ovh".into(),
+        api_url: base.clone(),
+        ..Default::default()
+    };
+    let ovh = client.fetch_lyrics("v2", "Track", "Band", None, 120.0, &ovh_cfg).await.unwrap();
+    assert!(!ovh.synced);
+    assert_eq!(ovh.source.as_deref(), Some("Lyrics.ovh"));
+    assert_eq!(ovh.plain_lyrics.as_deref(), Some("Plain OVH lyrics text"));
+
+    // Auto mode falls back from LRCLIB 404 -> NetEase
+    let auto_cfg = SyncedLyricsConfig {
+        enabled: true,
+        source: "auto".into(),
+        api_url: base,
+        ..Default::default()
+    };
+    let auto_res = client.fetch_lyrics("v3", "Track", "Band", None, 120.0, &auto_cfg).await.unwrap();
+    assert!(auto_res.synced);
+    assert_eq!(auto_res.source.as_deref(), Some("NetEase"));
 }

@@ -265,8 +265,8 @@ impl OsMediaControls {
             return Self { controls: None };
         }
         let config = PlatformConfig {
-            dbus_name: "pear_desktop_rs",
-            display_name: "Pear Desktop",
+            dbus_name: "ripepear",
+            display_name: "RipePear",
             hwnd,
         };
         let mut controls = match MediaControls::new(config) {

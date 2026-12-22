@@ -1,19 +1,19 @@
 [package]
-name = "pear-desktop-rs"
-version = "0.3.0"
+name = "ripepear"
+version = "0.4.0"
 edition = "2024"
-description = "Native Rust rewrite of Pear Desktop (YouTube Music Desktop App with custom plugins)"
+description = "RipePear — native Rust YouTube Music desktop client with built-in plugins"
 license = "Apache-2.0"
 readme = "README.md"
 rust-version = "1.88"
-repository = "https://github.com/YaPrivetik/pear-desktop-rs"
+repository = "https://github.com/YaPrivetik/RipePear"
 
 [lib]
-name = "pear_desktop_rs"
+name = "ripepear"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pear-desktop-rs"
+name = "ripepear"
 path = "src/main.rs"
 
 [features]

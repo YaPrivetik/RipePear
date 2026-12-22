@@ -115,10 +115,12 @@ pub fn is_allowed_remote_command(cmd: &PlayerControlCommand) -> bool {
     !matches!(
         cmd,
         PlayerControlCommand::Navigate(_)
+            | PlayerControlCommand::BridgeRpc { .. }
             | PlayerControlCommand::Reload
             | PlayerControlCommand::ForceReload
             | PlayerControlCommand::OpenSettings
             | PlayerControlCommand::SyncConfig
+            | PlayerControlCommand::PluginConfigChanged(_)
             | PlayerControlCommand::InjectThemes
             | PlayerControlCommand::RunSmokeCheck
     )
@@ -303,7 +305,7 @@ pub fn build_router(state: ApiState) -> Router {
 }
 
 pub async fn bind_listener(cfg: &ApiServerConfig) -> std::io::Result<(tokio::net::TcpListener, SocketAddr)> {
-    let addr = format!("{}:{}", cfg.hostname, cfg.port);
+    let addr = crate::plugins::mcp_server::format_bind_addr(&cfg.hostname, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let local = listener.local_addr()?;
     info!("API server listening on http://{}", local);
@@ -580,9 +582,12 @@ async fn seek_to_handler(
     Json(body): Json<SeekPayload>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
+    if !body.seconds.is_finite() || body.seconds < 0.0 || body.seconds > 86_400.0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     Ok(dispatch_cmd(
         &state,
-        PlayerControlCommand::SeekTo(body.seconds.max(0.0)),
+        PlayerControlCommand::SeekTo(body.seconds),
     ))
 }
 
@@ -640,6 +645,10 @@ async fn add_queue_handler(
     Json(body): Json<AddQueuePayload>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
+    let vid = body.video_id.trim();
+    if !crate::plugins::mcp_server::is_valid_video_id(vid) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let insert_next = body
         .insert_position
         .as_deref()
@@ -647,7 +656,7 @@ async fn add_queue_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::AddToQueue {
-            video_id: body.video_id,
+            video_id: vid.to_string(),
             insert_next,
         },
     ))
@@ -683,7 +692,14 @@ async fn search_handler(
     Json(body): Json<SearchPayload>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Search(body.query)))
+    let query = body.query.trim();
+    if query.is_empty() || query.len() > 256 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(dispatch_cmd(
+        &state,
+        PlayerControlCommand::Search(query.to_string()),
+    ))
 }
 
 async fn ws_handler(

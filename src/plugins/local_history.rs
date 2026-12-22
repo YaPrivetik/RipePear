@@ -162,7 +162,7 @@ impl HistoryStore {
 
     pub fn query(&self, filter: Option<&str>, limit: usize) -> (Vec<HistoryEntry>, usize) {
         let total = self.entries.len();
-        let q = filter.unwrap_or("").trim().to_ascii_lowercase();
+        let q = filter.unwrap_or("").trim().to_lowercase();
         let max_items = limit.clamp(1, 500);
         let filtered: Vec<HistoryEntry> = self
             .entries
@@ -171,11 +171,11 @@ impl HistoryStore {
                 if q.is_empty() {
                     return true;
                 }
-                e.title.to_ascii_lowercase().contains(&q)
-                    || e.artist.to_ascii_lowercase().contains(&q)
+                e.title.to_lowercase().contains(&q)
+                    || e.artist.to_lowercase().contains(&q)
                     || e.album
                         .as_deref()
-                        .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|a| a.to_lowercase().contains(&q))
             })
             .take(max_items)
             .cloned()

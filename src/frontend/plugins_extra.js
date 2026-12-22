@@ -1,4 +1,4 @@
-// Pear Desktop Rust - Extended Convenience & UX Plugins (Trusted-Types-Safe)
+// RipePear - Extended Convenience & UX Plugins (Trusted-Types-Safe)
 (function () {
   if (window.__PEAR_PLUGINS_EXTRA_INIT__) return;
   window.__PEAR_PLUGINS_EXTRA_INIT__ = true;
@@ -27,6 +27,35 @@
   function getCtrl() {
     const rt = getRuntime();
     return (rt && rt.ctrl) || window.__PEAR_CONTROL__ || null;
+  }
+
+  function isRu() {
+    const ctrl = getCtrl();
+    const st = ctrl && ctrl.getState ? ctrl.getState() : null;
+    return Boolean(st && st.bootstrap && st.bootstrap.lang === "ru");
+  }
+
+  function L(ru, en) {
+    return isRu() ? ru : en;
+  }
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  function makeSvg(paths, className, viewBox) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", viewBox || "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (className) svg.setAttribute("class", className);
+    for (const d of paths) {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    }
+    return svg;
   }
 
   function el(tag, className, text) {
@@ -62,7 +91,8 @@
   }
 
   document.addEventListener("click", (e) => {
-    if (activePopover && !activePopover.contains(e.target) && !e.target.closest(".pear-pill-btn")) {
+    const targetEl = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
+    if (activePopover && !activePopover.contains(e.target) && !(targetEl && targetEl.closest && targetEl.closest(".pear-pill-btn"))) {
       closePopover();
     }
   });
@@ -96,10 +126,24 @@
   const sleepState = {
     mode: "off", // "off" | "countdown" | "end-of-track"
     endAtMs: 0,
+    totalMs: 0,
     timerId: null,
     preFadeVol: null,
-    lastPillText: "Timer",
+    lastPillText: "",
   };
+
+  function sleepDefaultLabel() {
+    return L("Таймер", "Timer");
+  }
+
+  function setSleepPillVisual(text, progress) {
+    const btn = document.getElementById("pear-sleep-pill");
+    if (!btn) return;
+    const lbl = btn.querySelector(".pear-sleep-lbl");
+    if (lbl) lbl.textContent = text;
+    btn.classList.toggle("is-active", sleepState.mode !== "off");
+    btn.style.setProperty("--pear-timer-progress", String(Math.max(0, Math.min(1, progress || 0))));
+  }
 
   function stopSleepTimer(restoreVol) {
     if (sleepState.timerId) {
@@ -112,19 +156,20 @@
     }
     sleepState.mode = "off";
     sleepState.endAtMs = 0;
+    sleepState.totalMs = 0;
     sleepState.preFadeVol = null;
-    sleepState.lastPillText = "Timer";
-    const btn = document.getElementById("pear-sleep-pill");
-    if (btn) btn.textContent = "Timer";
+    sleepState.lastPillText = "";
+    setSleepPillVisual(sleepDefaultLabel(), 0);
   }
 
   function startSleepCountdown(minutes) {
     stopSleepTimer(true);
     const mins = Math.max(1, Math.min(480, Number(minutes) || 30));
     sleepState.mode = "countdown";
-    sleepState.endAtMs = Date.now() + mins * 60_000;
+    sleepState.totalMs = mins * 60_000;
+    sleepState.endAtMs = Date.now() + sleepState.totalMs;
     const ctrl = getCtrl();
-    if (ctrl) ctrl.showToast(`Sleep timer set for ${mins}m`, 2200);
+    if (ctrl) ctrl.showToast(L(`Таймер сна: ${mins} мин`, `Sleep timer set for ${mins}m`), 2200);
 
     const tick = () => {
       if (!isEnabled("sleep-timer")) {
@@ -132,7 +177,6 @@
         return;
       }
       const remMs = sleepState.endAtMs - Date.now();
-      const btn = document.getElementById("pear-sleep-pill");
       if (remMs <= 0) {
         const v = document.querySelector("video");
         const restore = sleepState.preFadeVol;
@@ -143,12 +187,13 @@
         } else if (ctrl) {
           ctrl.pause();
         }
-        if (ctrl) ctrl.showToast("Sleep timer finished: playback paused", 3000);
+        if (ctrl) ctrl.showToast(L("Таймер сна завершён: пауза", "Sleep timer finished: playback paused"), 3000);
         return;
       }
       const txt = formatTime(Math.ceil(remMs / 1000));
       sleepState.lastPillText = txt;
-      if (btn) btn.textContent = txt;
+      const ratio = sleepState.totalMs > 0 ? remMs / sleepState.totalMs : 0;
+      setSleepPillVisual(txt, ratio);
 
       const fadeEnabled = pCfg("sleep-timer").fadeOut !== false;
       if (fadeEnabled && remMs <= 10_000) {
@@ -166,11 +211,10 @@
   function startSleepEndOfTrack() {
     stopSleepTimer(true);
     sleepState.mode = "end-of-track";
-    sleepState.lastPillText = "End";
-    const btn = document.getElementById("pear-sleep-pill");
-    if (btn) btn.textContent = "End";
+    sleepState.lastPillText = L("Конец", "End");
+    setSleepPillVisual(sleepState.lastPillText, 1);
     const ctrl = getCtrl();
-    if (ctrl) ctrl.showToast("Playback will pause after this track", 2400);
+    if (ctrl) ctrl.showToast(L("Пауза в конце текущего трека", "Playback will pause after this track"), 2400);
   }
 
   window.__PEAR_SLEEP_TIMER__ = {
@@ -196,6 +240,25 @@
     if (!root) {
       root = el("div", "pear-mini-player");
       root.id = "pear-mini-player";
+      root.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest("button, input, a, select, .pear-resize-handle")) return;
+        e.preventDefault();
+        if (ctrl) ctrl.postIpc({ type: "dragWindow" });
+      });
+
+      for (const dir of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
+        const handle = el("div", `pear-resize-handle pear-resize-${dir}`);
+        handle.setAttribute("data-resize", dir);
+        handle.setAttribute("aria-hidden", "true");
+        handle.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (ctrl) ctrl.postIpc({ type: "dragResizeWindow", direction: dir });
+        });
+        root.appendChild(handle);
+      }
 
       const row = el("div", "pear-mini-row");
       const art = el("img", "pear-mini-art");
@@ -203,7 +266,7 @@
       art.alt = "Album art";
 
       const meta = el("div", "pear-mini-meta");
-      const titleEl = el("div", "pear-mini-title", "Nothing playing");
+      const titleEl = el("div", "pear-mini-title", L("Ничего не играет", "Nothing playing"));
       titleEl.id = "pear-mini-title";
       const artistEl = el("div", "pear-mini-artist", "YouTube Music");
       artistEl.id = "pear-mini-artist";
@@ -211,26 +274,30 @@
       meta.appendChild(artistEl);
 
       const controls = el("div", "pear-mini-controls");
-      const prevBtn = el("button", "pear-mini-btn", "⏮");
+      const prevBtn = el("button", "pear-mini-btn");
       prevBtn.type = "button";
-      prevBtn.setAttribute("aria-label", "Previous track");
+      prevBtn.setAttribute("aria-label", L("Предыдущий трек", "Previous track"));
+      prevBtn.appendChild(makeSvg(["M19 20L9 12l10-8v16z", "M5 19V5"], "pear-pill-ico"));
       prevBtn.addEventListener("click", () => ctrl && ctrl.previous());
 
-      const playBtn = el("button", "pear-mini-btn pear-mini-btn--primary", "⏯");
+      const playBtn = el("button", "pear-mini-btn pear-mini-btn--primary");
       playBtn.id = "pear-mini-play";
       playBtn.type = "button";
-      playBtn.setAttribute("aria-label", "Play or Pause");
+      playBtn.setAttribute("aria-label", L("Пауза или воспроизведение", "Play or Pause"));
+      playBtn.appendChild(makeSvg(["M6 4l14 8-14 8V4z"], "pear-pill-ico"));
       playBtn.addEventListener("click", () => ctrl && ctrl.togglePlay());
 
-      const nextBtn = el("button", "pear-mini-btn", "⏭");
+      const nextBtn = el("button", "pear-mini-btn");
       nextBtn.type = "button";
-      nextBtn.setAttribute("aria-label", "Next track");
+      nextBtn.setAttribute("aria-label", L("Следующий трек", "Next track"));
+      nextBtn.appendChild(makeSvg(["M5 4l10 8-10 8V4z", "M19 5v14"], "pear-pill-ico"));
       nextBtn.addEventListener("click", () => ctrl && ctrl.next());
 
-      const expandBtn = el("button", "pear-mini-btn", "⤢");
+      const expandBtn = el("button", "pear-mini-btn");
       expandBtn.type = "button";
-      expandBtn.title = "Exit Mini Player (Esc)";
-      expandBtn.setAttribute("aria-label", "Exit Mini Player");
+      expandBtn.title = L("Выйти из мини-плеера (Esc)", "Exit Mini Player (Esc)");
+      expandBtn.setAttribute("aria-label", expandBtn.title);
+      expandBtn.appendChild(makeSvg(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"], "pear-pill-ico"));
       expandBtn.addEventListener("click", () => {
         if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: false });
       });
@@ -295,7 +362,19 @@
     const playBtn = document.getElementById("pear-mini-play");
     const vol = document.getElementById("pear-mini-vol");
     if (v) {
-      if (playBtn) playBtn.textContent = v.paused ? "▶" : "⏸";
+      root.classList.toggle("is-paused", Boolean(v.paused));
+      if (playBtn) {
+        const nextMode = v.paused ? "play" : "pause";
+        if (playBtn.getAttribute("data-state") !== nextMode) {
+          playBtn.setAttribute("data-state", nextMode);
+          clearChildren(playBtn);
+          playBtn.appendChild(
+            v.paused
+              ? makeSvg(["M6 4l14 8-14 8V4z"], "pear-pill-ico pear-ico-pop")
+              : makeSvg(["M6 4h4v16H6z", "M14 4h4v16h-4z"], "pear-pill-ico pear-ico-pop")
+          );
+        }
+      }
       if (vol) vol.value = String(Math.round((v.volume || 0) * 100));
     }
   }
@@ -351,8 +430,8 @@
       video.currentTime = pos;
       if (ctrl && typeof ctrl.showActionToast === "function") {
         ctrl.showActionToast(
-          `Resumed at ${formatTime(pos)}`,
-          "Start over",
+          L(`Продолжено с ${formatTime(pos)}`, `Resumed at ${formatTime(pos)}`),
+          L("Сначала", "Start over"),
           () => {
             const vNow = document.querySelector("video");
             if (vNow) vNow.currentTime = 0;
@@ -362,8 +441,8 @@
       }
     } else if (ctrl && typeof ctrl.showActionToast === "function") {
       ctrl.showActionToast(
-        `Saved position: ${formatTime(pos)}`,
-        "Resume",
+        L(`Сохранена позиция: ${formatTime(pos)}`, `Saved position: ${formatTime(pos)}`),
+        L("Продолжить", "Resume"),
         () => {
           const vNow = document.querySelector("video");
           if (vNow) vNow.currentTime = pos;
@@ -406,7 +485,7 @@
     if (typeof prof.volume === "number" && Number.isFinite(prof.volume) && ctrl) {
       ctrl.setVolume(Math.max(0, Math.min(100, prof.volume)));
     }
-    if (ctrl) ctrl.showToast(`Audio profile applied: ${prof.label || prof.preset || "Device"}`, 2000);
+    if (ctrl) ctrl.showToast(L(`Применён профиль: ${prof.label || prof.preset || "Устройство"}`, `Audio profile applied: ${prof.label || prof.preset || "Device"}`), 2000);
   }
 
   // =========================================================================
@@ -422,31 +501,31 @@
     const ctrl = getCtrl();
     const rt = getRuntime();
     const cmds = [
-      { label: "Playback: Play / Pause", hint: "Action", run: () => ctrl && ctrl.togglePlay() },
-      { label: "Playback: Next Track", hint: "Action", run: () => ctrl && ctrl.next() },
-      { label: "Playback: Previous Track", hint: "Action", run: () => ctrl && ctrl.previous() },
-      { label: "Playback: Like Current Track", hint: "Action", run: () => ctrl && ctrl.like() },
-      { label: "Playback: Shuffle", hint: "Action", run: () => ctrl && ctrl.shuffle() },
-      { label: "Open Pear Desktop Settings", hint: "Ctrl+,", run: () => ctrl && ctrl.openSettings() },
+      { label: L("Плеер: Пауза / Воспроизведение", "Playback: Play / Pause"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.togglePlay() },
+      { label: L("Плеер: Следующий трек", "Playback: Next Track"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.next() },
+      { label: L("Плеер: Предыдущий трек", "Playback: Previous Track"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.previous() },
+      { label: L("Плеер: Лайк текущему треку", "Playback: Like Current Track"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.like() },
+      { label: L("Плеер: Перемешать", "Playback: Shuffle"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.shuffle() },
+      { label: L("Открыть настройки RipePear", "Open RipePear Settings"), hint: "Ctrl+,", run: () => ctrl && ctrl.openSettings() },
       {
-        label: "Mini Player: Toggle Compact Mode",
-        hint: "Window",
+        label: L("Мини-плеер: переключить компактный режим", "Mini Player: Toggle Compact Mode"),
+        hint: L("Окно", "Window"),
         run: () => {
           const st = ctrl && ctrl.getState ? ctrl.getState() : null;
           const cur = Boolean(st && st.runtimeStatus && st.runtimeStatus.miniPlayerActive);
           if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: !cur });
         },
       },
-      { label: "Sleep Timer: 15 minutes", hint: "Timer", run: () => startSleepCountdown(15) },
-      { label: "Sleep Timer: 30 minutes", hint: "Timer", run: () => startSleepCountdown(30) },
-      { label: "Sleep Timer: End of track", hint: "Timer", run: () => startSleepEndOfTrack() },
-      { label: "Sleep Timer: Cancel", hint: "Timer", run: () => stopSleepTimer(true) },
+      { label: L("Таймер сна: 15 минут", "Sleep Timer: 15 minutes"), hint: L("Таймер", "Timer"), run: () => startSleepCountdown(15) },
+      { label: L("Таймер сна: 30 минут", "Sleep Timer: 30 minutes"), hint: L("Таймер", "Timer"), run: () => startSleepCountdown(30) },
+      { label: L("Таймер сна: до конца трека", "Sleep Timer: End of track"), hint: L("Таймер", "Timer"), run: () => startSleepEndOfTrack() },
+      { label: L("Таймер сна: отменить", "Sleep Timer: Cancel"), hint: L("Таймер", "Timer"), run: () => stopSleepTimer(true) },
     ];
 
     const presets = window.__PEAR_EQ_PRESETS__ || {};
     for (const [name, bands] of Object.entries(presets)) {
       cmds.push({
-        label: `Equalizer Preset: ${name}`,
+        label: L(`Пресет эквалайзера: ${name}`, `Equalizer Preset: ${name}`),
         hint: "EQ",
         run: () => {
           if (ctrl) {
@@ -455,7 +534,7 @@
               plugin_id: "equalizer",
               patch: { enabled: true, preset: name, bands },
             });
-            ctrl.showToast(`EQ Preset: ${name}`, 1800);
+            ctrl.showToast(L(`Пресет EQ: ${name}`, `EQ Preset: ${name}`), 1800);
           }
         },
       });
@@ -466,12 +545,12 @@
     for (const p of catalog) {
       const enabled = Boolean(rt && rt.config && rt.config.plugins && rt.config.plugins[p.id] && rt.config.plugins[p.id].enabled);
       cmds.push({
-        label: `${enabled ? "Disable" : "Enable"} Plugin: ${p.name}`,
+        label: `${enabled ? L("Выключить", "Disable") : L("Включить", "Enable")}: ${p.name}`,
         hint: p.category,
         run: () => {
           if (ctrl) {
             ctrl.postIpc({ type: "setPluginEnabled", plugin_id: p.id, enabled: !enabled });
-            ctrl.showToast(`${p.name}: ${!enabled ? "enabled" : "disabled"}`, 1800);
+            ctrl.showToast(`${p.name}: ${!enabled ? L("вкл", "enabled") : L("выкл", "disabled")}`, 1800);
           }
         },
       });
@@ -486,6 +565,7 @@
   }
 
   function renderPaletteList(listEl, query) {
+    const prevScrollTop = listEl.scrollTop;
     clearChildren(listEl);
     const q = (query || "").trim().toLowerCase();
     const all = buildPaletteCommands();
@@ -494,11 +574,13 @@
       paletteState.selectedIdx = Math.max(0, paletteState.filtered.length - 1);
     }
     if (!paletteState.filtered.length) {
-      listEl.appendChild(el("div", "pear-cmd-empty", "No matching commands"));
+      listEl.appendChild(el("div", "pear-cmd-empty", L("Ничего не найдено", "No matching commands")));
       return;
     }
+    let selectedEl = null;
     paletteState.filtered.forEach((cmd, idx) => {
-      const item = el("button", "pear-cmd-item" + (idx === paletteState.selectedIdx ? " selected" : ""));
+      const isSelected = idx === paletteState.selectedIdx;
+      const item = el("button", "pear-cmd-item" + (isSelected ? " selected" : ""));
       item.type = "button";
       item.appendChild(el("span", "", cmd.label));
       item.appendChild(el("span", "pear-meta-tag", cmd.hint));
@@ -507,7 +589,12 @@
         cmd.run();
       });
       listEl.appendChild(item);
+      if (isSelected) selectedEl = item;
     });
+    listEl.scrollTop = prevScrollTop;
+    if (selectedEl && typeof selectedEl.scrollIntoView === "function") {
+      selectedEl.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function openCommandPalette() {
@@ -518,10 +605,34 @@
       overlay.addEventListener("click", (e) => {
         if (e.target === overlay) closeCommandPalette();
       });
+      overlay.addEventListener("wheel", (e) => {
+        e.stopPropagation();
+        let node = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
+        let canScroll = false;
+        while (node && node !== overlay) {
+          if (node.nodeType === 1) {
+            const cs = getComputedStyle(node);
+            if (
+              e.deltaY !== 0 &&
+              (cs.overflowY === "auto" || cs.overflowY === "scroll" || cs.overflowY === "overlay") &&
+              node.scrollHeight > node.clientHeight + 1 &&
+              ((e.deltaY < 0 && node.scrollTop > 0) ||
+                (e.deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1))
+            ) {
+              canScroll = true;
+              break;
+            }
+          }
+          node = node.parentElement;
+        }
+        if (!canScroll) {
+          e.preventDefault();
+        }
+      }, { passive: false });
       const box = el("div", "pear-cmd-box");
       const input = el("input", "pear-input pear-cmd-input");
-      input.placeholder = "Type a command, preset, or plugin...";
-      input.setAttribute("aria-label", "Command palette search");
+      input.placeholder = L("Введите команду, пресет или плагин...", "Type a command, preset, or plugin...");
+      input.setAttribute("aria-label", L("Поиск команд", "Command palette search"));
       const list = el("div", "pear-cmd-list");
 
       input.addEventListener("input", () => {
@@ -560,6 +671,12 @@
       overlay.appendChild(box);
       document.body.appendChild(overlay);
       paletteState.overlay = overlay;
+    }
+    if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.close === "function") {
+      const settingsOverlay = document.getElementById("pear-settings-overlay");
+      if (settingsOverlay && !settingsOverlay.classList.contains("hidden")) {
+        window.__PEAR_SETTINGS__.close();
+      }
     }
     const input = paletteState.overlay.querySelector(".pear-cmd-input");
     const list = paletteState.overlay.querySelector(".pear-cmd-list");
@@ -639,6 +756,8 @@
 
   function updateLoudnessNormalization() {
     if (!isEnabled("loudness-normalization") || document.hidden) return;
+    const rt = getRuntime();
+    if (rt && (rt.fadingOutActive || rt.crossfadeTimer || rt.pendingFadeIn)) return;
     const now = performance.now();
     if (now - lastNormTickMs < 250) return;
     lastNormTickMs = now;
@@ -686,12 +805,15 @@
     const song = st && st.currentSong;
     if (!song || !ctrl) return;
     const tpl = String(pCfg("quick-track-actions").copyTemplate || "{artist} - {title}");
+    const artistVal = song.artist || "Unknown Artist";
+    const titleVal = song.title || "Unknown Title";
+    const albumVal = song.album || "";
     const text = tpl
-      .replace("{artist}", song.artist || "Unknown Artist")
-      .replace("{title}", song.title || "Unknown Title")
-      .replace("{album}", song.album || "");
+      .replace(/\{artist\}/g, () => artistVal)
+      .replace(/\{title\}/g, () => titleVal)
+      .replace(/\{album\}/g, () => albumVal);
     ctrl.copyText(text);
-    ctrl.showToast("Copied: " + text, 2000);
+    ctrl.showToast(L("Скопировано: ", "Copied: ") + text, 2000);
   }
 
   // =========================================================================
@@ -717,7 +839,7 @@
       if (v && v.paused) v.play().catch(() => {});
       if (pCfg("auto-confirm-when-paused").showToast) {
         const ctrl = getCtrl();
-        if (ctrl) ctrl.showToast("Auto-confirmed playback", 1800);
+        if (ctrl) ctrl.showToast(L("Воспроизведение подтверждено", "Auto-confirmed playback"), 1800);
       }
     }
   }
@@ -758,11 +880,11 @@
     const bar = el("div", "pear-playlist-search-bar");
     bar.id = "pear-playlist-search-bar";
     const input = el("input", "pear-input");
-    input.placeholder = "Filter tracks in playlist...";
-    input.setAttribute("aria-label", "Filter tracks in playlist");
+    input.placeholder = L("Фильтр треков в плейлисте...", "Filter tracks in playlist...");
+    input.setAttribute("aria-label", input.placeholder);
     const countEl = el("span", "pear-meta-tag");
     countEl.id = "pear-playlist-search-count";
-    const clearBtn = el("button", "pear-btn", "Clear");
+    const clearBtn = el("button", "pear-btn", L("Сброс", "Clear"));
     clearBtn.type = "button";
     clearBtn.addEventListener("click", () => {
       input.value = "";
@@ -813,17 +935,26 @@
     onPlayerBarPills(wrap) {
       const ctrl = getCtrl();
       if (isEnabled("sleep-timer")) {
-        const stBtn = el("button", "pear-pill-btn", sleepState.lastPillText);
+        const stBtn = el("button", "pear-pill-btn" + (sleepState.mode !== "off" ? " is-active" : ""));
         stBtn.id = "pear-sleep-pill";
         stBtn.type = "button";
-        stBtn.title = "Sleep Timer";
+        stBtn.title = L("Таймер сна", "Sleep Timer");
+        stBtn.appendChild(makeSvg(["M12 22a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M12 7v5l3 2"], "pear-pill-ico"));
+        const stLbl = el("span", "pear-sleep-lbl pear-pill-lbl", sleepState.lastPillText || sleepDefaultLabel());
+        stBtn.appendChild(stLbl);
+        const stFill = el("span", "pear-timer-fill");
+        stBtn.appendChild(stFill);
+        const remRatio = sleepState.mode === "countdown" && sleepState.totalMs > 0
+          ? Math.max(0, Math.min(1, (sleepState.endAtMs - Date.now()) / sleepState.totalMs))
+          : (sleepState.mode === "end-of-track" ? 1 : 0);
+        stBtn.style.setProperty("--pear-timer-progress", String(remRatio));
         stBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           togglePopover("sleep-timer", stBtn, (pop) => {
-            pop.appendChild(el("div", "pear-popover-title", "Sleep Timer"));
+            pop.appendChild(el("div", "pear-popover-title", L("Таймер сна", "Sleep Timer")));
             const grid = el("div", "pear-popover-row");
             for (const m of [15, 30, 45, 60]) {
-              const b = el("button", "pear-btn", `${m}m`);
+              const b = el("button", "pear-btn", L(`${m} мин`, `${m}m`));
               b.type = "button";
               b.addEventListener("click", () => {
                 startSleepCountdown(m);
@@ -832,7 +963,7 @@
               grid.appendChild(b);
             }
             pop.appendChild(grid);
-            const endBtn = el("button", "pear-btn", "End of current track");
+            const endBtn = el("button", "pear-btn", L("В конце текущего трека", "End of current track"));
             endBtn.type = "button";
             endBtn.addEventListener("click", () => {
               startSleepEndOfTrack();
@@ -840,7 +971,7 @@
             });
             pop.appendChild(endBtn);
             if (sleepState.mode !== "off") {
-              const cancelBtn = el("button", "pear-btn", "Cancel timer");
+              const cancelBtn = el("button", "pear-btn", L("Отменить таймер", "Cancel timer"));
               cancelBtn.type = "button";
               cancelBtn.addEventListener("click", () => {
                 stopSleepTimer(true);
@@ -854,18 +985,19 @@
       }
 
       if (isEnabled("ab-loop")) {
-        const abBtn = el("button", "pear-pill-btn", abState.a !== null && abState.b !== null ? "A-B*" : "A-B");
+        const abActive = abState.a !== null && abState.b !== null;
+        const abBtn = el("button", "pear-pill-btn" + (abActive ? " is-active" : ""), abActive ? "A-B*" : "A-B");
         abBtn.type = "button";
-        abBtn.title = "A-B Loop & Bookmarks";
+        abBtn.title = L("Повтор фрагмента A-B и закладки", "A-B Loop & Bookmarks");
         abBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           togglePopover("ab-loop", abBtn, (pop) => {
-            pop.appendChild(el("div", "pear-popover-title", "A-B Loop & Bookmarks"));
+            pop.appendChild(el("div", "pear-popover-title", L("Повтор A-B и закладки", "A-B Loop & Bookmarks")));
             const row = el("div", "pear-popover-row");
             const v = document.querySelector("video");
             const cur = v ? v.currentTime : 0;
 
-            const setA = el("button", "pear-btn", abState.a !== null ? `A: ${formatTime(abState.a)}` : "Set A");
+            const setA = el("button", "pear-btn", abState.a !== null ? `A: ${formatTime(abState.a)}` : L("Точка A", "Set A"));
             setA.type = "button";
             setA.addEventListener("click", () => {
               abState.a = cur;
@@ -874,7 +1006,7 @@
               closePopover();
             });
 
-            const setB = el("button", "pear-btn", abState.b !== null ? `B: ${formatTime(abState.b)}` : "Set B");
+            const setB = el("button", "pear-btn", abState.b !== null ? `B: ${formatTime(abState.b)}` : L("Точка B", "Set B"));
             setB.type = "button";
             setB.addEventListener("click", () => {
               abState.b = cur;
@@ -883,7 +1015,7 @@
               closePopover();
             });
 
-            const clr = el("button", "pear-btn", "Clear");
+            const clr = el("button", "pear-btn", L("Сброс", "Clear"));
             clr.type = "button";
             clr.addEventListener("click", () => {
               abState.a = null;
@@ -899,7 +1031,7 @@
 
             const rt = getRuntime();
             const vid = (rt && rt.currentVideoId) || "";
-            const addBm = el("button", "pear-btn", `+ Bookmark (${formatTime(cur)})`);
+            const addBm = el("button", "pear-btn", L(`Закладка (${formatTime(cur)})`, `+ Bookmark (${formatTime(cur)})`));
             addBm.type = "button";
             addBm.addEventListener("click", () => {
               if (!vid) return;
@@ -909,7 +1041,7 @@
               map[vid] = list.slice(0, 20);
               saveBookmarks(map);
               closePopover();
-              if (ctrl) ctrl.showToast(`Bookmark saved at ${formatTime(cur)}`, 1800);
+              if (ctrl) ctrl.showToast(L(`Закладка: ${formatTime(cur)}`, `Bookmark saved at ${formatTime(cur)}`), 1800);
             });
             pop.appendChild(addBm);
 
@@ -926,7 +1058,7 @@
                 });
                 const del = el("button", "pear-btn", "×");
                 del.type = "button";
-                del.setAttribute("aria-label", "Delete bookmark");
+                del.setAttribute("aria-label", L("Удалить закладку", "Delete bookmark"));
                 del.addEventListener("click", () => {
                   const map = loadBookmarks();
                   if (Array.isArray(map[vid])) {
@@ -947,43 +1079,56 @@
       }
 
       if (isEnabled("quick-track-actions")) {
-        const qtaBtn = el("button", "pear-pill-btn", "⋯");
+        const qtaBtn = el("button", "pear-pill-btn");
         qtaBtn.type = "button";
-        qtaBtn.setAttribute("aria-label", "Quick Track Actions");
-        qtaBtn.title = "Quick Track Actions";
+        qtaBtn.setAttribute("aria-label", L("Быстрые действия с треком", "Quick Track Actions"));
+        qtaBtn.title = qtaBtn.getAttribute("aria-label");
+        const dotsSvg = document.createElementNS(SVG_NS, "svg");
+        dotsSvg.setAttribute("viewBox", "0 0 24 24");
+        dotsSvg.setAttribute("fill", "currentColor");
+        dotsSvg.setAttribute("aria-hidden", "true");
+        dotsSvg.setAttribute("class", "pear-pill-ico pear-pill-ico--more");
+        for (const cx of [5, 12, 19]) {
+          const c = document.createElementNS(SVG_NS, "circle");
+          c.setAttribute("cx", String(cx));
+          c.setAttribute("cy", "12");
+          c.setAttribute("r", "2");
+          dotsSvg.appendChild(c);
+        }
+        qtaBtn.appendChild(dotsSvg);
         qtaBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           togglePopover("quick-track-actions", qtaBtn, (pop) => {
-            pop.appendChild(el("div", "pear-popover-title", "Quick Track Actions"));
+            pop.appendChild(el("div", "pear-popover-title", L("Быстрые действия", "Quick Track Actions")));
             const st = ctrl && ctrl.getState ? ctrl.getState() : null;
             const song = st && st.currentSong;
             const rt = getRuntime();
             const actions = [
-              ["Copy Artist - Title", () => copyCurrentTrackText()],
+              [L("Копировать Исполнитель - Название", "Copy Artist - Title"), () => copyCurrentTrackText()],
               [
-                "Copy Track URL",
+                L("Копировать ссылку на трек", "Copy Track URL"),
                 () => {
                   if (song && song.videoId && ctrl) {
                     const url = buildTrackUrl(song.videoId);
                     ctrl.copyText(url);
-                    ctrl.showToast("Copied track URL", 1800);
+                    ctrl.showToast(L("Ссылка скопирована", "Copied track URL"), 1800);
                   }
                 },
               ],
               [
-                "Copy URL at Current Time",
+                L("Копировать ссылку с таймкодом", "Copy URL at Current Time"),
                 () => {
                   const v = document.querySelector("video");
                   const t = v ? Math.floor(v.currentTime || 0) : 0;
                   if (song && song.videoId && ctrl) {
                     const url = buildTrackUrl(song.videoId, t);
                     ctrl.copyText(url);
-                    ctrl.showToast(`Copied URL at ${formatTime(t)}`, 1800);
+                    ctrl.showToast(L(`Скопировано с ${formatTime(t)}`, `Copied URL at ${formatTime(t)}`), 1800);
                   }
                 },
               ],
               [
-                "Open in Browser",
+                L("Открыть в браузере", "Open in Browser"),
                 () => {
                   if (song && song.videoId && ctrl) {
                     ctrl.postIpc({ type: "openExternal", url: `https://music.youtube.com/watch?v=${song.videoId}` });
@@ -991,7 +1136,7 @@
                 },
               ],
               [
-                "Open Cover Art",
+                L("Открыть обложку", "Open Cover Art"),
                 () => {
                   if (song && song.imageSrc && ctrl) {
                     ctrl.postIpc({ type: "openExternal", url: song.imageSrc });
@@ -999,7 +1144,7 @@
                 },
               ],
               [
-                "Copy Lyrics",
+                L("Копировать текст песни", "Copy Lyrics"),
                 () => {
                   const lyr = rt && rt.lyricsData;
                   if (!lyr || !ctrl) return;
@@ -1008,9 +1153,9 @@
                     : (lyr.plainLyrics || "");
                   if (txt) {
                     ctrl.copyText(txt);
-                    ctrl.showToast("Copied lyrics", 1800);
+                    ctrl.showToast(L("Текст скопирован", "Copied lyrics"), 1800);
                   } else {
-                    ctrl.showToast("No lyrics loaded for this track", 2000);
+                    ctrl.showToast(L("Текст для трека не загружен", "No lyrics loaded for this track"), 2000);
                   }
                 },
               ],
@@ -1030,9 +1175,11 @@
       }
 
       if (isEnabled("mini-player")) {
-        const mpBtn = el("button", "pear-pill-btn", "Mini");
+        const mpBtn = el("button", "pear-pill-btn");
         mpBtn.type = "button";
-        mpBtn.title = "Switch to Mini Player";
+        mpBtn.title = L("Переключить в мини-плеер", "Switch to Mini Player");
+        mpBtn.appendChild(makeSvg(["M3 3h18v18H3z", "M11 11h7v7h-7z"], "pear-pill-ico"));
+        mpBtn.appendChild(el("span", "pear-pill-lbl", L("Мини", "Mini")));
         mpBtn.addEventListener("click", () => {
           if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: true });
         });
@@ -1066,7 +1213,7 @@
         const v = document.querySelector("video");
         if (v) v.pause();
         const ctrl = getCtrl();
-        if (ctrl) ctrl.showToast("Sleep timer: paused at track end", 3000);
+        if (ctrl) ctrl.showToast(L("Таймер сна: пауза в конце трека", "Sleep timer: paused at track end"), 3000);
       }
       if (abState.videoId !== vid && pCfg("ab-loop").clearOnTrackChange !== false) {
         abState.videoId = vid;

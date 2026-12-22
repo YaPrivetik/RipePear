@@ -1,4 +1,4 @@
-// Pear Desktop Rust - Trusted-Types-Safe Frontend Bridge
+// RipePear - Trusted-Types-Safe Frontend Bridge
 (function () {
   if (window.__PEAR_BRIDGE_INITIALIZED__) return;
   window.__PEAR_BRIDGE_INITIALIZED__ = true;
@@ -6,7 +6,7 @@
   const playerMetadataCache = new Map();
   const initialBootstrap = typeof __PEAR_BOOTSTRAP__ !== "undefined"
     ? __PEAR_BOOTSTRAP__
-    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.1.0" });
+    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.4.0" });
   const coreCssText = typeof __PEAR_CORE_CSS__ !== "undefined"
     ? __PEAR_CORE_CSS__
     : (window.__PEAR_CORE_CSS__ || "");
@@ -19,6 +19,8 @@
     lastShuffle: null,
     lastReportedPlaying: null,
     lastThemeSig: null,
+    themeTransitionTimer: null,
+    lastQueueSig: "",
     lastTimePost: 0,
     lastReportedUrl: "",
     videoHooked: new WeakSet(),
@@ -26,10 +28,12 @@
     apiServerAddr: null,
     runtimeStatus: {
       apiServer: { boundAddr: null, error: null },
+      mcpServer: { boundAddr: null, error: null },
       shortcutErrors: [],
       lastScrobble: null,
       activeDownloads: {},
       miniPlayerActive: false,
+      pipModeActive: false,
       history: { entries: [], total: 0 },
       update: { checking: false, available: null, error: null },
     },
@@ -226,6 +230,12 @@
     if (!song.album && domAlbum && domAlbum.textContent) {
       song.album = domAlbum.textContent.trim();
     }
+    const durationUpdated = Boolean(
+      state.currentSong &&
+      state.currentSong.videoId === song.videoId &&
+      (!state.currentSong.songDuration || state.currentSong.songDuration <= 0) &&
+      song.songDuration > 0
+    );
     const changed =
       !state.currentSong ||
       state.currentSong.videoId !== song.videoId ||
@@ -245,6 +255,7 @@
         postIpc({ type: "sponsorBlockLookup", video_id: song.videoId });
       }
       if (isPluginEnabled("synced-lyrics") && song.title) {
+        const lyrCfg = getPluginConfig("synced-lyrics");
         postIpc({
           type: "lyricsLookup",
           video_id: song.videoId || "",
@@ -252,11 +263,14 @@
           artist: song.artist || "",
           album: song.album || null,
           duration: song.songDuration || 0,
+          source_override: lyrCfg.source || null,
         });
       }
       if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onSongChanged === "function") {
         window.__PEAR_PLUGINS__.onSongChanged(song);
       }
+    } else if (durationUpdated) {
+      postIpc({ type: "songInfoUpdate", song });
     }
   }
 
@@ -267,7 +281,7 @@
     window.fetch = async function (input, init) {
       const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
       if (shouldBlockUrl(reqUrl)) {
-        return new Response("", { status: 204, statusText: "Blocked by Pear Desktop" });
+        return new Response("", { status: 204, statusText: "Blocked by RipePear" });
       }
 
       const resp = await origFetch.apply(this, arguments);
@@ -354,9 +368,28 @@
     if (!head) return;
     const list = Array.isArray(themes) ? themes : [];
     const sig = list.map((t) => (t ? `${t.path || ""}:${String(t.css || "").length}` : "")).join("|");
-    if (sig === state.lastThemeSig) return;
+    const existing = Array.from(document.querySelectorAll("style[data-pear-theme]"));
+    const domSig = existing
+      .map((el) => `${el.getAttribute("data-pear-theme") || ""}:${(el.textContent || "").length}`)
+      .join("|");
+    const atTail = existing.length === 0 || existing[existing.length - 1] === head.lastElementChild;
+    const isInitial = state.lastThemeSig === null;
+    if (sig === state.lastThemeSig && sig === domSig && atTail) return;
     state.lastThemeSig = sig;
-    document.querySelectorAll("style[data-pear-theme]").forEach((el) => el.remove());
+    if (document.documentElement) {
+      document.documentElement.style.colorScheme = "";
+    }
+    if (!isInitial && document.documentElement && !document.hidden) {
+      document.documentElement.classList.add("pear-theme-transitioning");
+      if (state.themeTransitionTimer) clearTimeout(state.themeTransitionTimer);
+      state.themeTransitionTimer = setTimeout(() => {
+        if (document.documentElement) {
+          document.documentElement.classList.remove("pear-theme-transitioning");
+        }
+        state.themeTransitionTimer = null;
+      }, 320);
+    }
+    existing.forEach((el) => el.remove());
     for (const t of list) {
       if (!t || !t.css) continue;
       const st = document.createElement("style");
@@ -402,11 +435,15 @@
     const cached = videoId ? playerMetadataCache.get(videoId) : null;
     const prevSame = state.currentSong && videoId && state.currentSong.videoId === videoId ? state.currentSong : null;
 
+    const curDur = (video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0) || (cached && cached.songDuration) || 0;
+    const durationUpdated = Boolean(state.currentSong && (!state.currentSong.songDuration || state.currentSong.songDuration <= 0) && curDur > 0);
+
     if (
       !state.currentSong ||
       state.currentSong.title !== title ||
       state.currentSong.artist !== artist ||
-      (videoId && state.currentSong.videoId !== videoId)
+      (videoId && state.currentSong.videoId !== videoId) ||
+      durationUpdated
     ) {
       handleExtractedSong({
         title,
@@ -415,7 +452,7 @@
         album: album || (cached && cached.album) || null,
         imageSrc: imageSrc || (cached && cached.imageSrc) || null,
         videoId,
-        songDuration: (video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0) || (cached && cached.songDuration) || 0,
+        songDuration: curDur,
         elapsedSeconds: video ? video.currentTime || 0 : 0,
         isPaused: video ? video.paused : false,
         url: videoId ? "https://music.youtube.com/watch?v=" + videoId : location.href,
@@ -461,6 +498,292 @@
         postIpc({ type: "shuffleUpdate", shuffle: shuf });
       }
     }
+
+    scrapeQueue();
+  }
+
+  function scrapeQueue() {
+    const nodes = document.querySelectorAll("ytmusic-player-queue-item");
+    if (!nodes.length) {
+      if (state.lastQueueSig !== "" && document.querySelector("ytmusic-player-queue")) {
+        state.lastQueueSig = "";
+        postIpc({ type: "queueUpdate", items: [] });
+      }
+      return;
+    }
+    const items = [];
+    nodes.forEach((node, index) => {
+      const titleEl = node.querySelector(".song-title, yt-formatted-string.song-title");
+      const artistEl = node.querySelector(".byline, yt-formatted-string.byline");
+      const durEl = node.querySelector(".duration, yt-formatted-string.duration");
+      const title = titleEl && titleEl.textContent ? titleEl.textContent.trim() : "";
+      if (!title) return;
+      const artist = artistEl && artistEl.textContent ? artistEl.textContent.trim() : "";
+      const duration = durEl && durEl.textContent ? durEl.textContent.trim() : null;
+      let videoId = null;
+      try {
+        const d = node.data || node.__data;
+        videoId = (d && (d.videoId || (d.navigationEndpoint && d.navigationEndpoint.watchEndpoint && d.navigationEndpoint.watchEndpoint.videoId))) || null;
+      } catch (_) {}
+      const selected = node.hasAttribute("selected") || node.getAttribute("play-button-state") === "playing";
+      items.push({ index, title, artist, duration, videoId, selected });
+    });
+    const sig = items.map((i) => `${i.index}:${i.title}:${i.videoId || ""}:${i.selected ? 1 : 0}`).join("|");
+    if (sig !== state.lastQueueSig) {
+      state.lastQueueSig = sig;
+      postIpc({ type: "queueUpdate", items });
+    }
+  }
+
+  function getCookieValue(name) {
+    try {
+      const parts = (document.cookie || "").split(";");
+      for (let i = 0; i < parts.length; i++) {
+        const kv = parts[i].trim();
+        if (kv.startsWith(name + "=")) {
+          return kv.slice(name.length + 1);
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  async function sha1Hex(input) {
+    const data = new TextEncoder().encode(input);
+    const hashBuf = await window.crypto.subtle.digest("SHA-1", data);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  async function buildSapisidHashHeader(origin) {
+    if (!window.crypto || !window.crypto.subtle) return null;
+    const sapisid = getCookieValue("SAPISID");
+    const p1 = getCookieValue("__Secure-1PAPISID");
+    const p3 = getCookieValue("__Secure-3PAPISID");
+    const primary = sapisid || p3 || p1;
+    if (!primary) return null;
+    const ts = Math.floor(Date.now() / 1000);
+    const parts = [];
+    parts.push(`SAPISIDHASH ${ts}_${await sha1Hex(`${ts} ${primary} ${origin}`)}`);
+    if (p1) parts.push(`SAPISID1PHASH ${ts}_${await sha1Hex(`${ts} ${p1} ${origin}`)}`);
+    if (p3) parts.push(`SAPISID3PHASH ${ts}_${await sha1Hex(`${ts} ${p3} ${origin}`)}`);
+    return parts.join(" ");
+  }
+
+  async function callAuthenticatedInnertube(endpoint, payload) {
+    const origin = "https://music.youtube.com";
+    const ytcfg = window.ytcfg && typeof window.ytcfg.get === "function" ? window.ytcfg : null;
+    const apiKey = ytcfg ? ytcfg.get("INNERTUBE_API_KEY") : "";
+    const baseCtx = (ytcfg && ytcfg.get("INNERTUBE_CONTEXT")) || {
+      client: {
+        clientName: "WEB_REMIX",
+        clientVersion: "1.20250101.01.00",
+        hl: (navigator.language || "en").split("-")[0],
+      },
+    };
+    const headers = {
+      "Content-Type": "application/json",
+      "X-Origin": origin,
+      "X-YouTube-Client-Name": String((ytcfg && ytcfg.get("INNERTUBE_CONTEXT_CLIENT_NAME")) || "67"),
+      "X-YouTube-Client-Version": String((ytcfg && ytcfg.get("INNERTUBE_CLIENT_VERSION")) || "1.20250101.01.00"),
+    };
+    const authHeader = await buildSapisidHashHeader(origin);
+    if (authHeader) headers["Authorization"] = authHeader;
+    const authUser = ytcfg ? ytcfg.get("SESSION_INDEX") : null;
+    if (authUser !== null && authUser !== undefined) headers["X-Goog-AuthUser"] = String(authUser);
+    const pageId = ytcfg ? ytcfg.get("DELEGATED_SESSION_ID") : null;
+    if (pageId) headers["X-Goog-PageId"] = String(pageId);
+
+    const url = `${origin}/youtubei/v1/${endpoint}?prettyPrint=false` + (apiKey ? `&key=${encodeURIComponent(apiKey)}` : "");
+    const body = Object.assign({ context: baseCtx }, payload || {});
+    const fetchFn = typeof origFetch === "function" ? origFetch : window.fetch;
+    const resp = await fetchFn(url, {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) {
+      throw new Error(`YouTube Music API HTTP ${resp.status}`);
+    }
+    return resp.json();
+  }
+
+  function extractRunsText(node) {
+    if (!node || typeof node !== "object") return "";
+    if (typeof node.simpleText === "string") return node.simpleText.trim();
+    if (Array.isArray(node.runs)) {
+      return node.runs.map((r) => (r && r.text) || "").join("").trim();
+    }
+    return "";
+  }
+
+  function collectPlaylistsFromBrowse(root) {
+    const found = [];
+    const seen = new Set();
+    const walk = (node, depth) => {
+      if (!node || typeof node !== "object" || depth > 24) return;
+      if (node.musicTwoRowItemRenderer) {
+        const r = node.musicTwoRowItemRenderer;
+        const browseId = r.navigationEndpoint && r.navigationEndpoint.browseEndpoint && r.navigationEndpoint.browseEndpoint.browseId;
+        const pid = (browseId && browseId.startsWith("VL") ? browseId.slice(2) : null) ||
+          (r.navigationEndpoint && r.navigationEndpoint.watchPlaylistEndpoint && r.navigationEndpoint.watchPlaylistEndpoint.playlistId);
+        const title = extractRunsText(r.title);
+        if (pid && title && !seen.has(pid)) {
+          seen.add(pid);
+          found.push({
+            playlistId: pid,
+            title,
+            subtitle: extractRunsText(r.subtitle),
+            browseId: browseId || ("VL" + pid),
+            url: "https://music.youtube.com/playlist?list=" + pid,
+          });
+        }
+      }
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+      } else {
+        const vals = Object.values(node);
+        for (let i = 0; i < vals.length; i++) walk(vals[i], depth + 1);
+      }
+    };
+    walk(root, 0);
+    return found;
+  }
+
+  function collectSetVideoIdsFromPlaylistBrowse(root) {
+    const map = {};
+    const walk = (node, depth) => {
+      if (!node || typeof node !== "object" || depth > 26) return;
+      if (node.musicResponsiveListItemRenderer) {
+        const r = node.musicResponsiveListItemRenderer;
+        const pdata = r.playlistItemData || {};
+        if (pdata.videoId && pdata.playlistSetVideoId && !map[pdata.videoId]) {
+          map[pdata.videoId] = pdata.playlistSetVideoId;
+        }
+      }
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+      } else {
+        const vals = Object.values(node);
+        for (let i = 0; i < vals.length; i++) walk(vals[i], depth + 1);
+      }
+    };
+    walk(root, 0);
+    return map;
+  }
+
+  async function executeBridgeRpc(method, params) {
+    const p = params && typeof params === "object" ? params : {};
+    const filterMap = {
+      songs: "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
+      videos: "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D",
+      albums: "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D",
+      artists: "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D",
+      playlists: "EgeKAQQoAEABagoQAxAEEAoQCRAF",
+    };
+
+    if (method === "ytmSearch") {
+      const body = { query: String(p.query || "") };
+      if (p.filter && filterMap[p.filter]) body.params = filterMap[p.filter];
+      return callAuthenticatedInnertube("search", body);
+    }
+    if (method === "ytmRadio") {
+      const vid = String(p.videoId || "");
+      return callAuthenticatedInnertube("next", {
+        videoId: vid,
+        playlistId: "RDAMVM" + vid,
+        isAudioOnly: true,
+      });
+    }
+    if (method === "ytmBrowse") {
+      return callAuthenticatedInnertube("browse", { browseId: String(p.browseId || "FEmusic_explore") });
+    }
+    if (method === "ytmListPlaylists") {
+      const raw = await callAuthenticatedInnertube("browse", { browseId: "FEmusic_liked_playlists" });
+      const playlists = collectPlaylistsFromBrowse(raw);
+      return { count: playlists.length, playlists };
+    }
+    if (method === "ytmCreatePlaylist") {
+      const payload = {
+        title: String(p.title || ""),
+        description: String(p.description || ""),
+        privacyStatus: String(p.privacyStatus || "PRIVATE"),
+      };
+      if (Array.isArray(p.videoIds) && p.videoIds.length) {
+        payload.videoIds = p.videoIds;
+      }
+      const res = await callAuthenticatedInnertube("playlist/create", payload);
+      const pid = res && res.playlistId ? String(res.playlistId) : "";
+      if (!pid) {
+        throw new Error("Playlist creation failed (not signed in or rejected by YouTube Music)");
+      }
+      return {
+        ok: true,
+        playlistId: pid,
+        title: payload.title,
+        privacyStatus: payload.privacyStatus,
+        addedCount: Array.isArray(p.videoIds) ? p.videoIds.length : 0,
+        url: "https://music.youtube.com/playlist?list=" + pid,
+      };
+    }
+    if (method === "ytmAddToPlaylist") {
+      const pid = String(p.playlistId || "").replace(/^VL/, "");
+      const vids = Array.isArray(p.videoIds) ? p.videoIds : [];
+      const actions = vids.map((vid) => ({
+        action: "ACTION_ADD_VIDEO",
+        addedVideoId: String(vid),
+      }));
+      const res = await callAuthenticatedInnertube("browse/edit_playlist", {
+        playlistId: pid,
+        actions,
+      });
+      if (res && res.status && res.status !== "STATUS_SUCCEEDED") {
+        throw new Error("YouTube Music rejected edit_playlist: " + res.status);
+      }
+      return {
+        ok: true,
+        playlistId: pid,
+        addedCount: vids.length,
+        url: "https://music.youtube.com/playlist?list=" + pid,
+      };
+    }
+    if (method === "ytmRemoveFromPlaylist") {
+      const pid = String(p.playlistId || "").replace(/^VL/, "");
+      const actions = [];
+      const svids = Array.isArray(p.setVideoIds) ? p.setVideoIds : [];
+      const vids = Array.isArray(p.videoIds) ? p.videoIds : [];
+      if (svids.length) {
+        for (let i = 0; i < svids.length; i++) {
+          const act = { action: "ACTION_REMOVE_VIDEO", setVideoId: String(svids[i]) };
+          if (vids[i]) act.removedVideoId = String(vids[i]);
+          actions.push(act);
+        }
+      }
+      const extraVids = svids.length ? vids.slice(svids.length) : vids;
+      if (extraVids.length) {
+        const browse = await callAuthenticatedInnertube("browse", { browseId: "VL" + pid });
+        const vidMap = collectSetVideoIdsFromPlaylistBrowse(browse);
+        for (const vid of extraVids) {
+          if (vidMap[vid]) {
+            actions.push({ action: "ACTION_REMOVE_VIDEO", setVideoId: vidMap[vid], removedVideoId: String(vid) });
+          }
+        }
+      }
+      if (!actions.length) {
+        throw new Error("None of the specified tracks were found in playlist " + pid);
+      }
+      const res = await callAuthenticatedInnertube("browse/edit_playlist", {
+        playlistId: pid,
+        actions,
+      });
+      if (res && res.status && res.status !== "STATUS_SUCCEEDED") {
+        throw new Error("YouTube Music rejected remove edit_playlist: " + res.status);
+      }
+      return { ok: true, playlistId: pid, removedCount: actions.length };
+    }
+    throw new Error("Unknown bridge RPC method: " + method);
   }
 
   function syncPlaybackState(video) {
@@ -627,8 +950,79 @@
         if (playBtn) playBtn.click();
       }
     },
-    addToQueue() {},
-    removeFromQueue() {},
+    addToQueue(videoId, insertNext) {
+      const vid = String(videoId || "").trim();
+      if (!/^[A-Za-z0-9_-]{6,32}$/.test(vid)) return;
+      const app = document.querySelector("ytmusic-app");
+      const queueInsertPosition = insertNext ? "INSERT_AFTER_CURRENT_VIDEO" : "INSERT_AT_END";
+      if (app && typeof app.dispatchEvent === "function") {
+        try {
+          app.dispatchEvent(new CustomEvent("yt-action", {
+            bubbles: true,
+            composed: true,
+            detail: {
+              actionName: "yt-add-to-queue-action",
+              args: [{
+                addToQueueCommand: {
+                  videoIds: [vid],
+                  queueInsertPosition,
+                },
+              }],
+            },
+          }));
+          showToast(insertNext ? "Added to play next" : "Added to queue", 1800);
+          setTimeout(scrapeQueue, 400);
+          return;
+        } catch (_) {}
+      }
+      if (!state.currentSong) {
+        location.href = "https://music.youtube.com/watch?v=" + encodeURIComponent(vid);
+      }
+    },
+    removeFromQueue(idx) {
+      const items = document.querySelectorAll("ytmusic-player-queue-item");
+      const item = items[idx];
+      if (!item) return;
+      const app = document.querySelector("ytmusic-app");
+      try {
+        const d = item.data || item.__data;
+        const vid = d && (d.videoId || (d.navigationEndpoint && d.navigationEndpoint.watchEndpoint && d.navigationEndpoint.watchEndpoint.videoId));
+        if (app && vid) {
+          app.dispatchEvent(new CustomEvent("yt-action", {
+            bubbles: true,
+            composed: true,
+            detail: {
+              actionName: "yt-remove-from-queue-action",
+              args: [{ removeFromQueueCommand: { videoId: vid } }],
+            },
+          }));
+          setTimeout(scrapeQueue, 300);
+          return;
+        }
+      } catch (_) {}
+      const menuBtn = item.querySelector("ytmusic-menu-renderer button, #menu button");
+      if (menuBtn && typeof menuBtn.click === "function") {
+        menuBtn.click();
+      }
+    },
+    handleBridgeRpc(requestId, method, params) {
+      const rid = String(requestId || "");
+      if (!rid) return;
+      Promise.resolve()
+        .then(() => executeBridgeRpc(method, params))
+        .then((result) => {
+          postIpc({ type: "bridgeRpcResponse", request_id: rid, ok: true, result: result ?? null });
+        })
+        .catch((err) => {
+          postIpc({
+            type: "bridgeRpcResponse",
+            request_id: rid,
+            ok: false,
+            result: null,
+            error: err && err.message ? String(err.message) : String(err || "Bridge RPC error"),
+          });
+        });
+    },
     search(query) {
       location.href = "https://music.youtube.com/search?q=" + encodeURIComponent(String(query || ""));
     },
@@ -656,6 +1050,21 @@
       if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.open === "function") {
         window.__PEAR_SETTINGS__.open();
       }
+    },
+    requestLyrics(sourceOverride) {
+      const song = state.currentSong;
+      if (!song || !song.title) return false;
+      const lyrCfg = getPluginConfig("synced-lyrics");
+      postIpc({
+        type: "lyricsLookup",
+        video_id: song.videoId || "",
+        title: song.title,
+        artist: song.artist || "",
+        album: song.album || null,
+        duration: song.songDuration || 0,
+        source_override: sourceOverride || lyrCfg.source || null,
+      });
+      return true;
     },
     syncConfig(payload) {
       if (!payload || typeof payload !== "object") return;
@@ -716,6 +1125,15 @@
       }
       if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onMiniPlayerChanged === "function") {
         window.__PEAR_PLUGINS__.onMiniPlayerChanged(Boolean(enabled));
+      }
+    },
+    onPipModeChanged(enabled) {
+      state.runtimeStatus.pipModeActive = Boolean(enabled);
+      if (document.documentElement) {
+        document.documentElement.classList.toggle("pear-pip-mode", Boolean(enabled));
+      }
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onPipModeChanged === "function") {
+        window.__PEAR_PLUGINS__.onPipModeChanged(Boolean(enabled));
       }
     },
     onHistoryData(payload) {
@@ -779,9 +1197,19 @@
         if (window.__PEAR_SETTINGS__) {
           window.__PEAR_SETTINGS__.open();
           const overlay = document.getElementById("pear-settings-overlay");
+          const modalBody = overlay ? overlay.querySelector(".pear-modal-body") : null;
           const cards = overlay ? overlay.querySelectorAll(".pear-card").length : 0;
           result.settingsCardCount = cards;
-          result.settingsRenderedOk = Boolean(overlay && !overlay.classList.contains("hidden") && cards >= 50);
+          let scrollMoved = false;
+          if (modalBody && modalBody.scrollHeight > modalBody.clientHeight) {
+            modalBody.scrollTop = 240;
+            scrollMoved = modalBody.scrollTop > 0;
+            modalBody.scrollTop = 0;
+          }
+          result.settingsScrollable = Boolean(modalBody && modalBody.scrollHeight > modalBody.clientHeight && scrollMoved);
+          result.settingsRenderedOk = Boolean(
+            overlay && !overlay.classList.contains("hidden") && cards >= 50 && result.settingsScrollable
+          );
           window.__PEAR_SETTINGS__.close();
         }
       } catch (e) {

@@ -3,6 +3,7 @@ use serde::Serialize;
 use crate::config::{AppConfig, ThemeCss};
 use crate::i18n::{self, Language};
 use crate::plugins::registry;
+use crate::themes::{self, BuiltinThemePayload};
 
 const MUSIC_PLAYER_CSS: &str = include_str!("music_player.css");
 const PLUGINS_CSS: &str = include_str!("plugins.css");
@@ -14,10 +15,39 @@ const SETTINGS_UI_JS: &str = include_str!("settings_ui.js");
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct LocalizedPluginPayload {
+    id: &'static str,
+    name: &'static str,
+    name_en: &'static str,
+    description: &'static str,
+    category: registry::PluginCategory,
+    runtime: registry::PluginRuntime,
+    default_enabled: bool,
+}
+
+fn localized_catalog(lang: Language) -> Vec<LocalizedPluginPayload> {
+    registry::catalog()
+        .iter()
+        .map(|p| LocalizedPluginPayload {
+            id: p.id,
+            name: p.localized_name(lang),
+            name_en: p.name,
+            description: p.localized_description(lang),
+            category: p.category,
+            runtime: p.runtime,
+            default_enabled: p.default_enabled,
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BootstrapPayload<'a> {
+    lang: &'static str,
     config: &'a AppConfig,
-    catalog: &'static [registry::PluginDescriptor],
+    catalog: Vec<LocalizedPluginPayload>,
     themes: Vec<ThemeCssPayload>,
+    builtin_themes: Vec<BuiltinThemePayload>,
     i18n: std::collections::HashMap<&'static str, &'static str>,
     version: &'static str,
 }
@@ -32,8 +62,9 @@ pub fn build_sync_state_js(config: &AppConfig, themes: &[ThemeCss]) -> String {
     let lang = Language::from_opt(config.options.language.as_deref());
     let sanitized = config.sanitized_for_frontend();
     let payload = BootstrapPayload {
+        lang: lang.code(),
         config: &sanitized,
-        catalog: registry::catalog(),
+        catalog: localized_catalog(lang),
         themes: themes
             .iter()
             .map(|t| ThemeCssPayload {
@@ -41,6 +72,7 @@ pub fn build_sync_state_js(config: &AppConfig, themes: &[ThemeCss]) -> String {
                 css: t.css.clone(),
             })
             .collect(),
+        builtin_themes: themes::localized_payloads(lang),
         i18n: i18n::ui_strings(lang),
         version: env!("CARGO_PKG_VERSION"),
     };
@@ -64,8 +96,9 @@ pub fn build_initialization_script_with_options(
     let lang = Language::from_opt(config.options.language.as_deref());
     let sanitized = config.sanitized_for_frontend();
     let payload = BootstrapPayload {
+        lang: lang.code(),
         config: &sanitized,
-        catalog: registry::catalog(),
+        catalog: localized_catalog(lang),
         themes: themes
             .iter()
             .map(|t| ThemeCssPayload {
@@ -73,6 +106,7 @@ pub fn build_initialization_script_with_options(
                 css: t.css.clone(),
             })
             .collect(),
+        builtin_themes: themes::localized_payloads(lang),
         i18n: i18n::ui_strings(lang),
         version: env!("CARGO_PKG_VERSION"),
     };
@@ -130,9 +164,21 @@ mod tests {
     }
 
     #[test]
+    fn ru_bootstrap_contains_russian_plugins_and_builtin_themes() {
+        let mut cfg = AppConfig::default();
+        cfg.options.language = Some("ru".to_string());
+        let js = build_initialization_script(&cfg, &[]);
+        assert!(js.contains("\"lang\":\"ru\""));
+        assert!(js.contains("Эквалайзер"));
+        assert!(js.contains("Глубокий OLED"));
+        assert!(js.contains("Дневная бумага"));
+    }
+
+    #[test]
     fn bootstrap_and_sync_scripts_never_expose_backend_secrets() {
         let mut cfg = AppConfig::default();
         cfg.merge_plugin_patch("api-server", &serde_json::json!({ "enabled": true, "secret": "TOP_SECRET_HMAC_KEY_999" }));
+        cfg.merge_plugin_patch("mcp-server", &serde_json::json!({ "enabled": true, "secret": "TOP_SECRET_MCP_KEY_888" }));
         cfg.merge_plugin_patch("scrobbler", &serde_json::json!({
             "scrobblers": {
                 "lastfm": { "secret": "TOP_SECRET_LFM_123", "sessionKey": "TOP_SECRET_SK_456" },
@@ -143,6 +189,7 @@ mod tests {
         let sync_js = build_sync_state_js(&cfg, &[]);
         for js in [&init_js, &sync_js] {
             assert!(!js.contains("TOP_SECRET_HMAC_KEY_999"));
+            assert!(!js.contains("TOP_SECRET_MCP_KEY_888"));
             assert!(!js.contains("TOP_SECRET_LFM_123"));
             assert!(!js.contains("TOP_SECRET_SK_456"));
             assert!(!js.contains("TOP_SECRET_LB_789"));

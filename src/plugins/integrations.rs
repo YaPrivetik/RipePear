@@ -59,14 +59,14 @@ pub fn build_tuna_payload(song: &SongInfo, is_playing: bool, elapsed: f64) -> se
             "album": song.album.as_deref().unwrap_or(""),
             "lyrics": "",
         },
-        "hostname": "Pear Desktop",
+        "hostname": "RipePear",
         "date": chrono_timestamp_secs(),
     })
 }
 
 pub fn build_lumiastream_payload(song: &SongInfo, is_playing: bool) -> serde_json::Value {
     serde_json::json!({
-        "origin": "pear-desktop-rs",
+        "origin": "ripepear",
         "data": {
             "isPlaying": is_playing,
             "title": song.title,

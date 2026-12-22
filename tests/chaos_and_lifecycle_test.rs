@@ -6,23 +6,23 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
-use pear_desktop_rs::app::single_instance::{self, InstanceAcquisition};
-use pear_desktop_rs::app::window::{is_allowed_in_app_url, is_safe_external_url};
-use pear_desktop_rs::config::ConfigStore;
-use pear_desktop_rs::ipc::FrontendMessage;
-use pear_desktop_rs::plugins::api_server::{self, ApiServerConfig, ApiState, AuthStrategy};
-use pear_desktop_rs::plugins::discord::{
+use ripepear::app::single_instance::{self, InstanceAcquisition};
+use ripepear::app::window::{is_allowed_in_app_url, is_safe_external_url};
+use ripepear::config::ConfigStore;
+use ripepear::ipc::FrontendMessage;
+use ripepear::plugins::api_server::{self, ApiServerConfig, ApiState, AuthStrategy};
+use ripepear::plugins::discord::{
     DiscordClient, DiscordPluginConfig, build_set_activity_payload, decode_ipc_frame,
 };
-use pear_desktop_rs::plugins::downloader::render_filename;
-use pear_desktop_rs::plugins::integrations::build_tuna_payload;
-use pear_desktop_rs::plugins::notifications::sanitize_toast_fields;
-use pear_desktop_rs::plugins::proxy::{build_http_client, parse_wry_proxy};
-use pear_desktop_rs::plugins::scrobbler::{ScrobblerClient, ScrobblerConfig, should_scrobble_media};
-use pear_desktop_rs::plugins::shortcuts::OsMediaControls;
-use pear_desktop_rs::plugins::sponsorblock::{SponsorBlockClient, SponsorBlockConfig};
-use pear_desktop_rs::plugins::synced_lyrics::{LyricsClient, SyncedLyricsConfig, parse_lrc};
-use pear_desktop_rs::song_info::{MediaType, SharedPlayerState, SongInfo};
+use ripepear::plugins::downloader::render_filename;
+use ripepear::plugins::integrations::build_tuna_payload;
+use ripepear::plugins::notifications::sanitize_toast_fields;
+use ripepear::plugins::proxy::{build_http_client, parse_wry_proxy};
+use ripepear::plugins::scrobbler::{ScrobblerClient, ScrobblerConfig, should_scrobble_media};
+use ripepear::plugins::shortcuts::OsMediaControls;
+use ripepear::plugins::sponsorblock::{SponsorBlockClient, SponsorBlockConfig};
+use ripepear::plugins::synced_lyrics::{LyricsClient, SyncedLyricsConfig, parse_lrc};
+use ripepear::song_info::{MediaType, SharedPlayerState, SongInfo};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;

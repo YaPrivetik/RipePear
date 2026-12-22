@@ -37,7 +37,7 @@ pub fn parse_wry_proxy(raw: &str) -> Option<ProxyConfig> {
 }
 
 pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
-    let ua = concat!("pear-desktop-rs/", env!("CARGO_PKG_VERSION"));
+    let ua = concat!("ripepear/", env!("CARGO_PKG_VERSION"));
     let base_builder = || {
         reqwest::Client::builder()
             .user_agent(ua)

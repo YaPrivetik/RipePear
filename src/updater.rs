@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 pub const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/YaPrivetik/pear-desktop-rs/releases/latest";
+    "https://api.github.com/repos/YaPrivetik/RipePear/releases/latest";
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
-    "https://github.com/YaPrivetik/pear-desktop-rs/releases/download/";
+    "https://github.com/YaPrivetik/RipePear/releases/download/";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -103,7 +103,7 @@ pub async fn check_latest_release(
         .assets
         .into_iter()
         .find(|a| {
-            a.name.eq_ignore_ascii_case("pear-desktop-rs.exe")
+            a.name.eq_ignore_ascii_case("ripepear.exe")
                 || a.name.to_ascii_lowercase().ends_with(".exe")
         })
         .filter(|a| is_allowed_release_download(&a.browser_download_url));
@@ -170,7 +170,7 @@ pub async fn download_and_stage_update(
         return Err("Downloaded file is not a valid Windows executable".to_string());
     }
 
-    let new_path = exe_dir.join("pear-desktop-rs.new.exe");
+    let new_path = exe_dir.join("ripepear.new.exe");
     let old_path = old_backup_path(&current_exe);
     let current_clone = current_exe.clone();
     let new_clone = new_path.clone();
@@ -230,9 +230,9 @@ mod tests {
     #[test]
     fn download_url_allowlist_blocks_untrusted_hosts() {
         assert!(is_allowed_release_download(
-            "https://github.com/YaPrivetik/pear-desktop-rs/releases/download/v0.3.1/pear-desktop-rs.exe"
+            "https://github.com/YaPrivetik/RipePear/releases/download/v0.4.0/ripepear.exe"
         ));
-        assert!(!is_allowed_release_download("https://evil.example/pear.exe"));
-        assert!(!is_allowed_release_download("http://github.com/YaPrivetik/pear-desktop-rs/releases/download/v0.3.1/pear.exe"));
+        assert!(!is_allowed_release_download("https://evil.example/ripepear.exe"));
+        assert!(!is_allowed_release_download("http://github.com/YaPrivetik/RipePear/releases/download/v0.4.0/ripepear.exe"));
     }
 }

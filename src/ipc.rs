@@ -57,6 +57,10 @@ pub enum FrontendMessage {
     RemoveThemeFile {
         path: String,
     },
+    SetBuiltinTheme {
+        #[serde(default)]
+        id: Option<String>,
+    },
     OpenExternal {
         url: String,
     },
@@ -71,6 +75,8 @@ pub enum FrontendMessage {
         #[serde(default)]
         duration: f64,
         video_id: String,
+        #[serde(default)]
+        source_override: Option<String>,
     },
     DownloadSong {
         video_id: String,
@@ -91,11 +97,28 @@ pub enum FrontendMessage {
         client_id: String,
     },
     ClearApiClients,
+    CopyMcpToken,
+    CopyMcpConfig,
+    BridgeRpcResponse {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        result: serde_json::Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
     CopyText {
         text: String,
     },
     SetMiniPlayer {
         enabled: bool,
+    },
+    SetPipMode {
+        enabled: bool,
+    },
+    DragWindow,
+    DragResizeWindow {
+        direction: String,
     },
     RequestHistory {
         #[serde(default)]
@@ -145,10 +168,16 @@ pub enum PlayerControlCommand {
     Search(String),
     Navigate(String),
     PlayPlaylist(String),
+    BridgeRpc {
+        request_id: String,
+        method: String,
+        params: serde_json::Value,
+    },
     Reload,
     ForceReload,
     OpenSettings,
     SyncConfig,
+    PluginConfigChanged(String),
     InjectThemes,
     RunSmokeCheck,
 }
@@ -196,11 +225,22 @@ impl PlayerControlCommand {
                 let pid = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into());
                 format!("playPlaylist({pid})")
             }
+            Self::BridgeRpc {
+                request_id,
+                method,
+                params,
+            } => {
+                let rid = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".into());
+                let m = serde_json::to_string(method).unwrap_or_else(|_| "\"\"".into());
+                let p = serde_json::to_string(params).unwrap_or_else(|_| "{}".into());
+                format!("handleBridgeRpc({rid}, {m}, {p})")
+            }
             Self::OpenSettings => "openSettings()".to_string(),
             Self::RunSmokeCheck => "runSmokeCheck()".to_string(),
             Self::Reload
             | Self::ForceReload
             | Self::SyncConfig
+            | Self::PluginConfigChanged(_)
             | Self::InjectThemes => return None,
         };
         Some(format!(
@@ -255,6 +295,17 @@ mod tests {
         let mini: FrontendMessage =
             serde_json::from_str(r#"{"type":"setMiniPlayer","enabled":true}"#).unwrap();
         assert!(matches!(mini, FrontendMessage::SetMiniPlayer { enabled: true }));
+
+        let pip: FrontendMessage =
+            serde_json::from_str(r#"{"type":"setPipMode","enabled":true}"#).unwrap();
+        assert!(matches!(pip, FrontendMessage::SetPipMode { enabled: true }));
+
+        let drag: FrontendMessage = serde_json::from_str(r#"{"type":"dragWindow"}"#).unwrap();
+        assert!(matches!(drag, FrontendMessage::DragWindow));
+
+        let resize: FrontendMessage =
+            serde_json::from_str(r#"{"type":"dragResizeWindow","direction":"se"}"#).unwrap();
+        assert!(matches!(resize, FrontendMessage::DragResizeWindow { direction } if direction == "se"));
 
         let cancel: FrontendMessage =
             serde_json::from_str(r#"{"type":"cancelDownload","video_id":"abc123"}"#).unwrap();

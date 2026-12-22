@@ -2249,37 +2249,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pear-desktop-rs"
-version = "0.3.0"
-dependencies = [
- "axum",
- "directories",
- "futures-util",
- "global-hotkey",
- "md5",
- "muda",
- "open",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "sha2",
- "souvlaki",
- "tao",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "tray-icon",
- "url",
- "webview2-com",
- "windows",
- "wry",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2598,6 +2567,37 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ripepear"
+version = "0.4.0"
+dependencies = [
+ "axum",
+ "directories",
+ "futures-util",
+ "global-hotkey",
+ "md5",
+ "muda",
+ "open",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "souvlaki",
+ "tao",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "tray-icon",
+ "url",
+ "webview2-com",
+ "windows",
+ "wry",
 ]
 
 [[package]]

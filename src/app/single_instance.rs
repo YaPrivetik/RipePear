@@ -127,7 +127,7 @@ where
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::core::PCWSTR;
 
-        let name = format!("Local\\PearDesktopRs_{}", config_hash(config_dir));
+        let name = format!("Local\\RipePear_{}", config_hash(config_dir));
         let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) };
         match handle {

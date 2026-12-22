@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use crate::song_info::SongInfo;
 
 pub const DISCORD_CLIENT_ID: &str = "463151177836658699";
-pub const GITHUB_URL: &str = "https://github.com/YaPrivetik/pear-desktop-rs";
+pub const GITHUB_URL: &str = "https://github.com/YaPrivetik/RipePear";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[repr(u8)]

@@ -8,7 +8,7 @@ use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
-use tao::window::{Fullscreen, WindowBuilder};
+use tao::window::{Fullscreen, ResizeDirection, WindowBuilder};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tray_icon::menu::MenuEvent as TrayMenuEvent;
@@ -186,6 +186,26 @@ fn apply_windows_dark_titlebar(window: &tao::window::Window) {
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &enabled as *const i32 as *const std::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn apply_windows_rounded_corners(window: &tao::window::Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+
+    let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
+    let pref = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
         );
     }
 }
@@ -553,7 +573,7 @@ pub fn run(args: CliArgs) -> i32 {
         ) {
             InstanceAcquisition::Primary(guard) => Some(guard),
             InstanceAcquisition::SecondaryForwarded => {
-                info!("Forwarded launch to existing Pear Desktop instance");
+                info!("Forwarded launch to existing RipePear instance");
                 return 0;
             }
         }
@@ -628,8 +648,18 @@ pub fn run(args: CliArgs) -> i32 {
 
     if args.api_only {
         info!("Running in --api-only headless mode");
+        let mgr_headless = Arc::clone(&plugin_mgr);
         tokio::spawn(async move {
-            while cmd_rx.recv().await.is_some() {}
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let PlayerControlCommand::PluginConfigChanged(pid) = cmd {
+                    mgr_headless.notify_config_changed();
+                    if pid == "api-server" {
+                        mgr_headless.reconcile_api_server().await;
+                    } else if pid == "mcp-server" {
+                        mgr_headless.reconcile_mcp_server().await;
+                    }
+                }
+            }
         });
         tokio::spawn(async move {
             while notify_rx.recv().await.is_some() {}
@@ -713,7 +743,7 @@ pub fn run(args: CliArgs) -> i32 {
         .custom_window_title
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Pear Desktop".to_string());
+        .unwrap_or_else(|| "RipePear".to_string());
 
     let init_width = cfg.window_size.width.max(480);
     let init_height = cfg.window_size.height.max(360);
@@ -792,6 +822,11 @@ pub fn run(args: CliArgs) -> i32 {
 
     // WebView2 setup
     let themes = config_store.load_theme_css();
+    info!(
+        "Loaded {} startup theme(s): {:?}",
+        themes.len(),
+        themes.iter().map(|t| t.path.as_str()).collect::<Vec<_>>()
+    );
     let init_script =
         frontend::build_initialization_script_with_options(&cfg, &themes, allow_local_and_about);
 
@@ -915,6 +950,9 @@ pub fn run(args: CliArgs) -> i32 {
     }
 
     let mut api_bound_addr: Option<SocketAddr> = None;
+    let mut api_bind_error: Option<String> = None;
+    let mut mcp_bound_addr: Option<SocketAddr> = None;
+    let mut mcp_bind_error: Option<String> = None;
     let mut mini_player_restore: Option<MiniPlayerRestore> = None;
     let mut smoke_triggered = false;
     let mut last_geometry_save: Option<std::time::Instant> = None;
@@ -1043,20 +1081,63 @@ pub fn run(args: CliArgs) -> i32 {
                                 &mut exit_code,
                                 control_flow,
                             );
-                            if is_bridge_ready && !initial_shortcut_errors.is_empty() {
-                                push_runtime_status(
-                                    &webview,
-                                    &mut diet,
-                                    serde_json::json!({ "shortcutErrors": initial_shortcut_errors }),
-                                );
+                            if is_bridge_ready {
+                                let mut status_patch = serde_json::Map::new();
+                                if !initial_shortcut_errors.is_empty() {
+                                    status_patch.insert(
+                                        "shortcutErrors".to_string(),
+                                        serde_json::json!(initial_shortcut_errors),
+                                    );
+                                }
+                                if api_bound_addr.is_some() || api_bind_error.is_some() {
+                                    status_patch.insert(
+                                        "apiServer".to_string(),
+                                        serde_json::json!({
+                                            "boundAddr": api_bound_addr.map(|a| a.to_string()),
+                                            "error": api_bind_error,
+                                        }),
+                                    );
+                                }
+                                if mcp_bound_addr.is_some() || mcp_bind_error.is_some() {
+                                    status_patch.insert(
+                                        "mcpServer".to_string(),
+                                        serde_json::json!({
+                                            "boundAddr": mcp_bound_addr.map(|a| a.to_string()),
+                                            "error": mcp_bind_error,
+                                        }),
+                                    );
+                                }
+                                if !status_patch.is_empty() {
+                                    push_runtime_status(
+                                        &webview,
+                                        &mut diet,
+                                        serde_json::Value::Object(status_patch),
+                                    );
+                                }
                             }
                         }
                         Err(e) => warn!("Malformed IPC message: {} ({})", e, raw),
                     },
 
-                    UserEvent::Control(cmd) => {
-                        handle_control_cmd(cmd, &window, &webview, &config_store, &mut diet);
-                    }
+                    UserEvent::Control(cmd) => match cmd {
+                        PlayerControlCommand::PluginConfigChanged(plugin_id) => {
+                            on_plugin_config_changed(
+                                &plugin_id,
+                                &window,
+                                &webview,
+                                &config_store,
+                                &plugin_mgr,
+                                &menu_bar,
+                                &mut shortcuts_bridge,
+                                &mut media_controls,
+                                &cmd_tx,
+                                &mut diet,
+                            );
+                        }
+                        other => {
+                            handle_control_cmd(other, &window, &webview, &config_store, &mut diet);
+                        }
+                    },
 
                     UserEvent::BackendNotify(notif) => match notif {
                         BackendNotification::SponsorBlockSegments { video_id, segments } => {
@@ -1110,8 +1191,20 @@ pub fn run(args: CliArgs) -> i32 {
                         }
                         BackendNotification::ApiServerStatus { bound_addr, error } => {
                             api_bound_addr = bound_addr;
+                            api_bind_error = error.clone();
                             let patch = serde_json::json!({
                                 "apiServer": {
+                                    "boundAddr": bound_addr.map(|a| a.to_string()),
+                                    "error": error,
+                                }
+                            });
+                            push_runtime_status(&webview, &mut diet, patch);
+                        }
+                        BackendNotification::McpServerStatus { bound_addr, error } => {
+                            mcp_bound_addr = bound_addr;
+                            mcp_bind_error = error.clone();
+                            let patch = serde_json::json!({
+                                "mcpServer": {
                                     "boundAddr": bound_addr.map(|a| a.to_string()),
                                     "error": error,
                                 }
@@ -1507,8 +1600,11 @@ fn handle_frontend_message(
     match msg {
         FrontendMessage::BridgeReady { url, plugins_loaded } => {
             info!("Frontend bridge ready at {} ({} plugins)", url, plugins_loaded);
-            if !smoke_test && is_ytm_url(&url) {
-                config_store.update(|c| c.url = url.clone());
+            if !smoke_test {
+                if is_ytm_url(&url) {
+                    config_store.update(|c| c.url = url.clone());
+                }
+                sync_frontend_config(webview, config_store, diet);
             }
             if smoke_test && !*smoke_triggered {
                 *smoke_triggered = true;
@@ -1547,7 +1643,7 @@ fn handle_frontend_message(
                 .get()
                 .options
                 .custom_window_title
-                .unwrap_or_else(|| "Pear Desktop".to_string());
+                .unwrap_or_else(|| "RipePear".to_string());
             if !song.title.is_empty() {
                 window.set_title(&format!("{} — {}", song.title, title_base));
             }
@@ -1607,6 +1703,10 @@ fn handle_frontend_message(
             }
         }
         FrontendMessage::SetPluginEnabled { plugin_id, enabled } => {
+            if crate::plugins::registry::find_plugin(&plugin_id).is_none() {
+                warn!("Rejected SetPluginEnabled for unknown plugin_id: {}", plugin_id);
+                return;
+            }
             config_store.update(|c| c.set_plugin_enabled(&plugin_id, enabled));
             on_plugin_config_changed(
                 &plugin_id,
@@ -1622,6 +1722,10 @@ fn handle_frontend_message(
             );
         }
         FrontendMessage::UpdatePluginConfig { plugin_id, patch } => {
+            if crate::plugins::registry::find_plugin(&plugin_id).is_none() {
+                warn!("Rejected UpdatePluginConfig for unknown plugin_id: {}", plugin_id);
+                return;
+            }
             config_store.update(|c| c.merge_plugin_patch(&plugin_id, &patch));
             on_plugin_config_changed(
                 &plugin_id,
@@ -1643,6 +1747,23 @@ fn handle_frontend_message(
             config_store.update(|c| c.options.themes.retain(|t| t != &path));
             sync_frontend_config(webview, config_store, diet);
         }
+        FrontendMessage::SetBuiltinTheme { id } => {
+            let valid_id = id.and_then(|raw| {
+                let trimmed = raw.trim().to_string();
+                if crate::themes::find_builtin(&trimmed).is_some() {
+                    Some(trimmed)
+                } else {
+                    None
+                }
+            });
+            config_store.update(|c| {
+                c.options.themes.retain(|t| !t.starts_with("builtin:"));
+                if let Some(tid) = valid_id {
+                    c.options.themes.insert(0, format!("builtin:{tid}"));
+                }
+            });
+            sync_frontend_config(webview, config_store, diet);
+        }
         FrontendMessage::OpenExternal { url } => {
             if is_safe_external_url(&url) {
                 let _ = open::that(&url);
@@ -1662,10 +1783,11 @@ fn handle_frontend_message(
             album,
             duration,
             video_id,
+            source_override,
         } => {
             let mgr = Arc::clone(plugin_mgr);
             tokio::spawn(async move {
-                mgr.lookup_lyrics(video_id, title, artist, album, duration)
+                mgr.lookup_lyrics(video_id, title, artist, album, duration, source_override)
                     .await;
             });
         }
@@ -1758,6 +1880,60 @@ fn handle_frontend_message(
             });
             sync_frontend_config(webview, config_store, diet);
         }
+        FrontendMessage::CopyMcpToken => {
+            let secret = crate::plugins::mcp_server::ensure_mcp_secret(config_store);
+            let token = crate::plugins::mcp_server::issue_mcp_token(&secret);
+            let msg_js = match copy_to_clipboard(&token) {
+                Ok(()) => serde_json::json!("MCP Bearer token copied to clipboard"),
+                Err(e) => serde_json::json!(format!("Clipboard error: {e}")),
+            };
+            sync_frontend_config(webview, config_store, diet);
+            let js = format!(
+                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2600);"
+            );
+            eval_script_resuming(webview, &js, diet);
+        }
+        FrontendMessage::CopyMcpConfig => {
+            let secret = crate::plugins::mcp_server::ensure_mcp_secret(config_store);
+            let mcp_cfg: crate::plugins::mcp_server::McpServerConfig =
+                config_store.get().plugin_config("mcp-server");
+            let needs_auth = mcp_cfg.auth_required
+                || !crate::plugins::mcp_server::is_loopback_host(&mcp_cfg.hostname);
+            let tok_opt = if needs_auth {
+                Some(crate::plugins::mcp_server::issue_mcp_token(&secret))
+            } else {
+                None
+            };
+            let exe_str = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            let snippet = crate::plugins::mcp_server::build_client_config_snippet(
+                &mcp_cfg,
+                tok_opt.as_deref(),
+                exe_str.as_deref(),
+            );
+            let pretty = serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".into());
+            let msg_js = match copy_to_clipboard(&pretty) {
+                Ok(()) => serde_json::json!("MCP client config JSON copied to clipboard"),
+                Err(e) => serde_json::json!(format!("Clipboard error: {e}")),
+            };
+            sync_frontend_config(webview, config_store, diet);
+            let js = format!(
+                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2800);"
+            );
+            eval_script_resuming(webview, &js, diet);
+        }
+        FrontendMessage::BridgeRpcResponse {
+            request_id,
+            ok,
+            result,
+            error,
+        } => {
+            let hub = Arc::clone(&plugin_mgr.bridge_rpc);
+            tokio::spawn(async move {
+                hub.resolve(&request_id, ok, result, error).await;
+            });
+        }
         FrontendMessage::CopyText { text } => {
             let safe: String = text.chars().take(65_536).collect();
             let _ = copy_to_clipboard(&safe);
@@ -1773,6 +1949,25 @@ fn handle_frontend_message(
                 mini_player_restore,
             );
         }
+        FrontendMessage::SetPipMode { enabled } => {
+            apply_pip_mode(
+                enabled,
+                window,
+                webview,
+                config_store,
+                menu_bar,
+                diet,
+                mini_player_restore,
+            );
+        }
+        FrontendMessage::DragWindow => {
+            let _ = window.drag_window();
+        }
+        FrontendMessage::DragResizeWindow { direction } => {
+            if let Some(dir) = parse_resize_direction(&direction) {
+                let _ = window.drag_resize_window(dir);
+            }
+        }
         FrontendMessage::RequestHistory { query, limit } => {
             let mgr = Arc::clone(plugin_mgr);
             tokio::spawn(async move {
@@ -1784,7 +1979,7 @@ fn handle_frontend_message(
             let p = proxy.clone();
             tokio::spawn(async move {
                 let (ext, content) = mgr.export_history_content(&format).await;
-                let default_name = format!("pear-history.{ext}");
+                let default_name = format!("ripepear-history.{ext}");
                 let saved = tokio::task::spawn_blocking(move || {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_file_name(&default_name)
@@ -1880,6 +2075,11 @@ fn on_plugin_config_changed(
         tokio::spawn(async move {
             mgr.reconcile_api_server().await;
         });
+    } else if plugin_id == "mcp-server" {
+        let mgr = Arc::clone(plugin_mgr);
+        tokio::spawn(async move {
+            mgr.reconcile_mcp_server().await;
+        });
     } else if plugin_id == "shortcuts" {
         let sc: ShortcutsConfig = cfg.plugin_config("shortcuts");
         let errs = shortcuts_bridge.apply_config(&sc);
@@ -1917,7 +2117,7 @@ fn apply_runtime_options(
                 .custom_window_title
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Pear Desktop".to_string());
+                .unwrap_or_else(|| "RipePear".to_string());
             window.set_title(&title);
         }
         "tray" => {
@@ -2087,13 +2287,80 @@ fn push_runtime_status(
     eval_script_resuming(webview, &js, diet);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactWindowMode {
+    MiniPlayer,
+    Pip,
+}
+
 #[derive(Debug, Clone)]
 struct MiniPlayerRestore {
+    mode: CompactWindowMode,
     inner_size: LogicalSize<u32>,
     outer_pos: Option<PhysicalPosition<i32>>,
     always_on_top: bool,
     hide_menu: bool,
     maximized: bool,
+    decorations: bool,
+    resizable: bool,
+}
+
+fn capture_window_restore(
+    mode: CompactWindowMode,
+    window: &tao::window::Window,
+    config_store: &ConfigStore,
+) -> MiniPlayerRestore {
+    let cfg = config_store.get();
+    let scale = window.scale_factor();
+    let size = window.inner_size().to_logical::<u32>(scale);
+    MiniPlayerRestore {
+        mode,
+        inner_size: LogicalSize::new(size.width.max(480), size.height.max(360)),
+        outer_pos: window.outer_position().ok(),
+        always_on_top: cfg.options.always_on_top,
+        hide_menu: cfg.options.hide_menu,
+        maximized: window.is_maximized(),
+        decorations: window.is_decorated(),
+        resizable: window.is_resizable(),
+    }
+}
+
+fn parse_resize_direction(raw: &str) -> Option<ResizeDirection> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "n" | "north" => Some(ResizeDirection::North),
+        "s" | "south" => Some(ResizeDirection::South),
+        "e" | "east" => Some(ResizeDirection::East),
+        "w" | "west" => Some(ResizeDirection::West),
+        "ne" | "northeast" => Some(ResizeDirection::NorthEast),
+        "nw" | "northwest" => Some(ResizeDirection::NorthWest),
+        "se" | "southeast" => Some(ResizeDirection::SouthEast),
+        "sw" | "southwest" => Some(ResizeDirection::SouthWest),
+        _ => None,
+    }
+}
+
+fn restore_compact_window(
+    prev: MiniPlayerRestore,
+    window: &tao::window::Window,
+    menu_bar: &AppMenuBar,
+) {
+    window.set_min_inner_size(None::<LogicalSize<u32>>);
+    window.set_decorations(prev.decorations);
+    window.set_resizable(prev.resizable);
+    #[cfg(windows)]
+    apply_windows_dark_titlebar(window);
+    menu_bar.set_visible(window, !prev.hide_menu);
+    window.set_always_on_top(prev.always_on_top);
+    window.set_inner_size(prev.inner_size);
+    if let Some(pos) = prev.outer_pos
+        && pos.x > -30000
+        && pos.y > -30000
+    {
+        window.set_outer_position(pos);
+    }
+    if prev.maximized {
+        window.set_maximized(true);
+    }
 }
 
 fn apply_mini_player_mode(
@@ -2107,16 +2374,21 @@ fn apply_mini_player_mode(
 ) {
     let cfg = config_store.get();
     if enabled {
-        if restore_slot.is_none() {
-            let scale = window.scale_factor();
-            let size = window.inner_size().to_logical::<u32>(scale);
-            *restore_slot = Some(MiniPlayerRestore {
-                inner_size: LogicalSize::new(size.width.max(480), size.height.max(360)),
-                outer_pos: window.outer_position().ok(),
-                always_on_top: cfg.options.always_on_top,
-                hide_menu: cfg.options.hide_menu,
-                maximized: window.is_maximized(),
-            });
+        if let Some(prev) = restore_slot.as_mut() {
+            if prev.mode == CompactWindowMode::Pip {
+                prev.mode = CompactWindowMode::MiniPlayer;
+                eval_script_resuming(
+                    webview,
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onPipModeChanged) window.__PEAR_CONTROL__.onPipModeChanged(false);",
+                    diet,
+                );
+            }
+        } else {
+            *restore_slot = Some(capture_window_restore(
+                CompactWindowMode::MiniPlayer,
+                window,
+                config_store,
+            ));
         }
         if window.is_maximized() {
             window.set_maximized(false);
@@ -2130,24 +2402,67 @@ fn apply_mini_player_mode(
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         menu_bar.set_visible(window, false);
+        window.set_decorations(false);
+        window.set_resizable(true);
+        window.set_min_inner_size(Some(LogicalSize::new(300u32, 108u32)));
         window.set_always_on_top(aot);
-        window.set_inner_size(LogicalSize::new(380u32, 136u32));
+        window.set_inner_size(LogicalSize::new(380u32, 120u32));
+        #[cfg(windows)]
+        apply_windows_rounded_corners(window);
     } else if let Some(prev) = restore_slot.take() {
-        menu_bar.set_visible(window, !prev.hide_menu);
-        window.set_always_on_top(prev.always_on_top);
-        window.set_inner_size(prev.inner_size);
-        if let Some(pos) = prev.outer_pos
-            && pos.x > -30000
-            && pos.y > -30000
-        {
-            window.set_outer_position(pos);
-        }
-        if prev.maximized {
-            window.set_maximized(true);
-        }
+        restore_compact_window(prev, window, menu_bar);
     }
     let js = format!(
         "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onMiniPlayerChanged) window.__PEAR_CONTROL__.onMiniPlayerChanged({enabled});"
+    );
+    eval_script_resuming(webview, &js, diet);
+}
+
+fn apply_pip_mode(
+    enabled: bool,
+    window: &tao::window::Window,
+    webview: &wry::WebView,
+    config_store: &ConfigStore,
+    menu_bar: &AppMenuBar,
+    diet: &mut TrayDietState,
+    restore_slot: &mut Option<MiniPlayerRestore>,
+) {
+    if enabled {
+        if let Some(prev) = restore_slot.as_mut() {
+            if prev.mode == CompactWindowMode::MiniPlayer {
+                prev.mode = CompactWindowMode::Pip;
+                eval_script_resuming(
+                    webview,
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onMiniPlayerChanged) window.__PEAR_CONTROL__.onMiniPlayerChanged(false);",
+                    diet,
+                );
+            }
+        } else {
+            *restore_slot = Some(capture_window_restore(
+                CompactWindowMode::Pip,
+                window,
+                config_store,
+            ));
+        }
+        if window.is_maximized() {
+            window.set_maximized(false);
+        }
+        if window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+        }
+        menu_bar.set_visible(window, false);
+        window.set_decorations(false);
+        window.set_resizable(true);
+        window.set_min_inner_size(Some(LogicalSize::new(260u32, 160u32)));
+        window.set_always_on_top(true);
+        window.set_inner_size(LogicalSize::new(384u32, 224u32));
+        #[cfg(windows)]
+        apply_windows_rounded_corners(window);
+    } else if let Some(prev) = restore_slot.take() {
+        restore_compact_window(prev, window, menu_bar);
+    }
+    let js = format!(
+        "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onPipModeChanged) window.__PEAR_CONTROL__.onPipModeChanged({enabled});"
     );
     eval_script_resuming(webview, &js, diet);
 }
@@ -2281,11 +2596,21 @@ mod tests {
         assert!(is_allowed_in_app_url("http://127.0.0.1:8080", true));
         assert!(is_allowed_in_app_url("about:blank", true));
         assert!(!is_allowed_in_app_url("https://evil.example", true));
-        assert!(is_safe_external_url("https://github.com/YaPrivetik/pear-desktop-rs"));
+        assert!(is_safe_external_url("https://github.com/YaPrivetik/RipePear"));
         assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_safe_external_url("javascript:alert(1)"));
         assert!(is_allowed_ipc_origin("https://music.youtube.com/watch?v=123", false));
         assert!(!is_allowed_ipc_origin("https://music.youtube.com.evil.example/frame", false));
         assert!(!is_allowed_ipc_origin("http://127.0.0.1.evil.example/", true));
+    }
+
+    #[test]
+    fn parse_resize_direction_maps_valid_and_rejects_invalid() {
+        assert_eq!(parse_resize_direction("n"), Some(ResizeDirection::North));
+        assert_eq!(parse_resize_direction("SE"), Some(ResizeDirection::SouthEast));
+        assert_eq!(parse_resize_direction("northwest"), Some(ResizeDirection::NorthWest));
+        assert_eq!(parse_resize_direction("west"), Some(ResizeDirection::West));
+        assert_eq!(parse_resize_direction("invalid"), None);
+        assert_eq!(parse_resize_direction(""), None);
     }
 }
