@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use directories::ProjectDirs;
@@ -315,6 +316,7 @@ pub struct ConfigStore {
     config_dir: PathBuf,
     config_path: PathBuf,
     inner: Arc<RwLock<AppConfig>>,
+    version: Arc<AtomicU64>,
     save_lock: Arc<Mutex<()>>,
 }
 
@@ -429,6 +431,7 @@ impl ConfigStore {
             config_dir,
             config_path,
             inner: Arc::new(RwLock::new(parsed)),
+            version: Arc::new(AtomicU64::new(0)),
             save_lock: Arc::new(Mutex::new(())),
         };
         if !store.config_path.exists() {
@@ -449,14 +452,34 @@ impl ConfigStore {
         self.config_dir.join("webview")
     }
 
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn read_with<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&AppConfig) -> R,
+    {
+        let guard = self.inner.read().unwrap_or_else(|e| {
+            warn!("config RwLock poisoned on read; recovering inner state");
+            e.into_inner()
+        });
+        f(&guard)
+    }
+
+    pub fn is_plugin_enabled(&self, plugin_id: &str) -> bool {
+        self.read_with(|c| c.is_plugin_enabled(plugin_id))
+    }
+
+    pub fn plugin_config<T>(&self, plugin_id: &str) -> T
+    where
+        T: Default + Serialize + DeserializeOwned,
+    {
+        self.read_with(|c| c.plugin_config(plugin_id))
+    }
+
     pub fn get(&self) -> AppConfig {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| {
-                warn!("config RwLock poisoned on read; recovering inner state");
-                e.into_inner()
-            })
-            .clone()
+        self.read_with(Clone::clone)
     }
 
     pub fn update<F, R>(&self, f: F) -> R
@@ -468,7 +491,9 @@ impl ConfigStore {
                 warn!("config RwLock poisoned on write; recovering inner state");
                 e.into_inner()
             });
-            f(&mut guard)
+            let out = f(&mut guard);
+            self.version.fetch_add(1, Ordering::Release);
+            out
         };
         if let Err(e) = self.save() {
             warn!("Failed to persist config.json: {}", e);
@@ -841,5 +866,25 @@ mod tests {
         ConfigStore::migrate_legacy_config_dir(legacy.path(), target.path());
         let kept = fs::read_to_string(target.path().join("config.json")).unwrap();
         assert!(kept.contains("/explore"));
+    }
+
+    #[test]
+    fn read_with_and_version_track_updates_without_full_clone() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::load_from_dir(tmp.path());
+        let v0 = store.version();
+        assert!(!store.is_plugin_enabled("local-history"));
+
+        store.update(|c| {
+            c.merge_plugin_patch("local-history", &serde_json::json!({ "enabled": true, "maxEntries": 500 }));
+        });
+        assert!(store.version() > v0);
+        assert!(store.is_plugin_enabled("local-history"));
+        let hist: crate::plugins::local_history::LocalHistoryConfig =
+            store.plugin_config("local-history");
+        assert!(hist.enabled);
+        assert_eq!(hist.max_entries, 500);
+        let url_len = store.read_with(|c| c.url.len());
+        assert_eq!(url_len, store.get().url.len());
     }
 }

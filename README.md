@@ -11,7 +11,7 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 
 ## Quick Download
 
-1. Download `ripepear.exe` (`6.36 MB`) from [GitHub Releases](https://github.com/YaPrivetik/RipePear/releases/latest).
+1. Download `ripepear.exe` (`6.39 MB`) from [GitHub Releases](https://github.com/YaPrivetik/RipePear/releases/latest).
 2. Run the executable directly on Windows 10/11 (uses the built-in Microsoft Edge WebView2 Runtime).
 
 ## Pear Desktop (Electron) vs RipePear
@@ -20,7 +20,7 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 |---|---|---|
 | **Core Stack** | Electron (Node.js + bundled Chromium) | Rust (`tao` + `wry` + `tokio` + `axum`) |
 | **WebView Engine** | Bundled Chromium | OS native WebView (Edge WebView2 on Windows) |
-| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `6.36 MB` single binary |
+| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `6.39 MB` single binary |
 | **Plugins** | JS/TS in Node.js | Native async Rust (`tokio`) + 51 built-in plugins |
 | **Audio DSP Overhead** | Depends on loaded scripts | Lazy `AudioContext` (initialized only when EQ/Compressor/Normalization/Visualizer/Skip-Silences are enabled) |
 | **Remote API (`26538`)** | Fastify / Node.js | `axum` HTTP + WebSocket with `--api-only` headless mode |

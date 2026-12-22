@@ -22,6 +22,7 @@ All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented 
 - **Themes & Startup Persistence**: Fixed theme CSS seams and contrast against live YouTube Music styles (`html[music-web-color-migration]`, repeating background gradients, chip heights, dark navbar blur overrides) and ensured the saved theme applies cleanly on reload instead of falling back.
 - **Bottom Player-Bar Toolbar**: Anchored `#pear-player-pills` before `#volume-slider` with compact icon-only mode at 4+ pills or narrow widths, stopped click/pointer bubbling so pill clicks no longer toggle the full-screen player page, and added automatic re-attachment after exiting Mini-Player or PiP.
 - **Crossfade Volume Spike**: Frozen loudness normalization during crossfade, filtered async `volumechange` echoes, handled early `onSongChanged` prefetch with `pendingFadeIn`, and enforced a strictly monotonic fade-out curve.
+- **Runtime & Frontend Overhead**: Offloaded `history.json` persistence to a debounced background writer (`spawn_blocking` + compact JSON + shutdown flush), narrowed and filtered the frontend `MutationObserver` to player/nav/popup/queue containers (ignoring own UI, ripples, and browse feed churn), and eliminated repeated `AppConfig`/`PlayerState` cloning on `500ms` `PositionChanged` ticks.
 
 ## [0.3.0] - 2026-12-17
 

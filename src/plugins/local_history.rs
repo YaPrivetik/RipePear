@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -152,12 +153,16 @@ impl HistoryStore {
     }
 
     pub fn record(&mut self, entry: HistoryEntry, max_entries: usize) {
+        self.record_in_memory(entry, max_entries);
+        self.save_atomic();
+    }
+
+    pub fn record_in_memory(&mut self, entry: HistoryEntry, max_entries: usize) {
         let cap = max_entries.clamp(50, 10_000);
         self.entries.push_front(entry);
         while self.entries.len() > cap {
             self.entries.pop_back();
         }
-        self.save_atomic();
     }
 
     pub fn query(&self, filter: Option<&str>, limit: usize) -> (Vec<HistoryEntry>, usize) {
@@ -184,8 +189,23 @@ impl HistoryStore {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.clear_in_memory();
         self.save_atomic();
+    }
+
+    pub fn clear_in_memory(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn persistence_snapshot(&self) -> (PathBuf, Vec<HistoryEntry>) {
+        (self.path.clone(), self.entries.iter().cloned().collect())
+    }
+
+    pub fn save_entries_atomic(path: &Path, entries: &[HistoryEntry]) {
+        let Ok(json) = serde_json::to_vec(entries) else {
+            return;
+        };
+        Self::write_bytes_atomic(path, &json);
     }
 
     pub fn export_json(&self) -> String {
@@ -235,24 +255,31 @@ impl HistoryStore {
     }
 
     fn save_atomic(&self) {
-        if let Some(parent) = self.path.parent()
+        let Ok(json) = serde_json::to_vec(&self.entries) else {
+            return;
+        };
+        Self::write_bytes_atomic(&self.path, &json);
+    }
+
+    fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        if let Some(parent) = path.parent()
             && let Err(e) = fs::create_dir_all(parent)
         {
             warn!("Failed to create history dir {:?}: {}", parent, e);
             return;
         }
-        let Ok(json) = serde_json::to_string_pretty(&self.entries) else {
-            return;
-        };
-        let tmp = self.path.with_extension("json.tmp");
-        if let Err(e) = fs::write(&tmp, json) {
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp = path.with_file_name(format!("history.{pid}.{seq}.tmp"));
+        if let Err(e) = fs::write(&tmp, bytes) {
             warn!("Failed to write temp history {:?}: {}", tmp, e);
             return;
         }
-        if let Err(e) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&self.path);
-            if let Err(e2) = fs::rename(&tmp, &self.path) {
-                warn!("Failed to save history {:?}: {} / {}", self.path, e, e2);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(path);
+            if let Err(e2) = fs::rename(&tmp, path) {
+                warn!("Failed to save history {:?}: {} / {}", path, e, e2);
                 let _ = fs::remove_file(&tmp);
             }
         }
@@ -311,5 +338,26 @@ mod tests {
         fs::write(&path, "{broken json").unwrap();
         let store = HistoryStore::load(&path);
         assert_eq!(store.query(None, 10).1, 0);
+    }
+
+    #[test]
+    fn in_memory_record_and_atomic_save_roundtrip_compact_json() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("history.json");
+        let mut store = HistoryStore::load(&path);
+        store.record_in_memory(sample_entry("v1", "One", "Artist"), 100);
+        store.record_in_memory(sample_entry("v2", "Two", "Artist"), 100);
+        assert!(!path.exists(), "in-memory record must not perform disk I/O");
+
+        let (snap_path, snap_entries) = store.persistence_snapshot();
+        HistoryStore::save_entries_atomic(&snap_path, &snap_entries);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains('\n'), "persisted history.json must be compact JSON");
+        assert_eq!(HistoryStore::load(&path).query(None, 10).1, 2);
+
+        store.clear_in_memory();
+        let (snap_path, snap_entries) = store.persistence_snapshot();
+        HistoryStore::save_entries_atomic(&snap_path, &snap_entries);
+        assert_eq!(HistoryStore::load(&path).query(None, 10).1, 0);
     }
 }

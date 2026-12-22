@@ -189,6 +189,10 @@ impl SharedPlayerState {
         self.state.read().await.clone()
     }
 
+    pub async fn current_song(&self) -> Option<SongInfo> {
+        self.state.read().await.current_song.clone()
+    }
+
     pub async fn update_song(&self, mut song: SongInfo) -> bool {
         if song.title.is_empty() && song.video_id.is_empty() {
             return false;

@@ -1250,7 +1250,118 @@
     }
 
     let domSyncTimer = null;
+    let activeObservers = [];
+    let currentObserverMode = "none";
+    let observedTargetsKey = "";
+    state.domSyncCount = 0;
+    state.observerMode = "none";
+
+    const NOISY_TAGS = new Set([
+      "TP-YT-PAPER-RIPPLE",
+      "TP-YT-PAPER-TOOLTIP",
+      "YT-INTERACTION",
+      "YT-TOUCH-FEEDBACK-SHAPE",
+    ]);
+
+    const isOwnNode = (node) => {
+      let cur = node && node.nodeType === 1 ? node : (node && node.parentElement);
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.id && cur.id.startsWith("pear-")) return true;
+        if (cur.classList && cur.classList.contains("pear-popover")) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const isNoisyOrOwnNode = (node) => {
+      if (!node) return true;
+      if (node.nodeType !== 1) return true;
+      if (NOISY_TAGS.has(node.tagName)) return true;
+      if (node.id && node.id.startsWith("pear-")) return true;
+      if (node.classList && node.classList.contains("pear-popover")) return true;
+      return isOwnNode(node);
+    };
+
+    const isRelevantMutationBatch = (records) => {
+      if (!records || !records.length) return false;
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        const target = rec.target;
+        if (isOwnNode(target)) continue;
+        // Text/child updates inside player-bar metadata always matter
+        if (
+          target &&
+          target.closest &&
+          target.closest("ytmusic-player-bar .title, ytmusic-player-bar .byline, ytmusic-player-bar ytmusic-like-button-renderer")
+        ) {
+          return true;
+        }
+        const added = rec.addedNodes;
+        for (let j = 0; added && j < added.length; j++) {
+          if (!isNoisyOrOwnNode(added[j])) return true;
+        }
+        const removed = rec.removedNodes;
+        for (let j = 0; removed && j < removed.length; j++) {
+          if (!isNoisyOrOwnNode(removed[j])) return true;
+        }
+      }
+      return false;
+    };
+
+    const disconnectDomObservers = () => {
+      for (let i = 0; i < activeObservers.length; i++) {
+        activeObservers[i].disconnect();
+      }
+      activeObservers = [];
+      observedTargetsKey = "";
+      currentObserverMode = "none";
+      state.observerMode = "none";
+    };
+
+    const handleMutations = (records) => {
+      if (document.hidden || domSyncTimer) return;
+      if (!isRelevantMutationBatch(records)) return;
+      scheduleDomSync(false);
+    };
+
+    const attachDomObservers = () => {
+      if (!document.body || document.hidden) return;
+      const playerBar = document.querySelector("ytmusic-player-bar");
+      const navBar = document.querySelector("ytmusic-nav-bar");
+      const popupContainer = document.querySelector("ytmusic-popup-container");
+      const queueEl = document.querySelector("ytmusic-player-queue");
+      const appShell = document.querySelector("ytmusic-app");
+
+      if (playerBar && navBar) {
+        const key = `targeted|${Boolean(popupContainer)}|${Boolean(queueEl)}|${Boolean(appShell)}`;
+        if (currentObserverMode === "targeted" && observedTargetsKey === key) return;
+        disconnectDomObservers();
+
+        const obs = new MutationObserver(handleMutations);
+        obs.observe(playerBar, { childList: true, subtree: true });
+        obs.observe(navBar, { childList: true, subtree: true });
+        if (popupContainer) obs.observe(popupContainer, { childList: true, subtree: true });
+        if (queueEl) obs.observe(queueEl, { childList: true });
+        obs.observe(appShell || document.body, { childList: true, subtree: false });
+
+        activeObservers.push(obs);
+        currentObserverMode = "targeted";
+        observedTargetsKey = key;
+        state.observerMode = "targeted";
+      } else {
+        if (currentObserverMode === "bootstrap") return;
+        disconnectDomObservers();
+        const obs = new MutationObserver(handleMutations);
+        obs.observe(document.body, { childList: true, subtree: true });
+        activeObservers.push(obs);
+        currentObserverMode = "bootstrap";
+        observedTargetsKey = "bootstrap";
+        state.observerMode = "bootstrap";
+      }
+    };
+
     const runDomSync = () => {
+      state.domSyncCount += 1;
       reportUrlIfChanged();
       hookVideoElement();
       scrapeDomSongInfo();
@@ -1258,33 +1369,49 @@
       if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.ensureUiAttached === "function") {
         window.__PEAR_PLUGINS__.ensureUiAttached();
       }
+      attachDomObservers();
     };
-    const observer = new MutationObserver(() => {
-      if (document.hidden || domSyncTimer) return;
-      domSyncTimer = setTimeout(() => {
+
+    const scheduleDomSync = (immediate) => {
+      if (document.hidden) return;
+      if (domSyncTimer) {
+        if (!immediate) return;
+        clearTimeout(domSyncTimer);
         domSyncTimer = null;
-        if (!document.hidden) runDomSync();
-      }, 150);
-    });
-    if (document.body && !document.hidden) {
-      observer.observe(document.body, { childList: true, subtree: true });
-    }
+      }
+      if (immediate) {
+        domSyncTimer = setTimeout(() => {
+          domSyncTimer = null;
+          if (!document.hidden) runDomSync();
+        }, 50);
+      } else {
+        domSyncTimer = setTimeout(() => {
+          domSyncTimer = null;
+          if (!document.hidden) runDomSync();
+        }, 200);
+      }
+    };
+
+    attachDomObservers();
+
+    const onSpaNav = () => scheduleDomSync(true);
+    window.addEventListener("yt-navigate-finish", onSpaNav);
+    window.addEventListener("popstate", onSpaNav);
+    window.addEventListener("hashchange", onSpaNav);
+
     document.addEventListener("visibilitychange", () => {
       const hidden = Boolean(document.hidden);
       if (document.documentElement) {
         document.documentElement.classList.toggle("pear-hidden", hidden);
       }
       if (hidden) {
-        observer.disconnect();
+        disconnectDomObservers();
         if (domSyncTimer) {
           clearTimeout(domSyncTimer);
           domSyncTimer = null;
         }
       } else {
         runDomSync();
-        if (document.body) {
-          observer.observe(document.body, { childList: true, subtree: true });
-        }
       }
       if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onVisibilityChanged === "function") {
         window.__PEAR_PLUGINS__.onVisibilityChanged(hidden);
