@@ -56,7 +56,7 @@ html.pear-theme-transitioning .pear-popover {
 .pear-floating-trigger {
   position: fixed;
   top: 12px;
-  right: 16px;
+  right: 120px;
   z-index: 99990;
   margin: 0;
 }
@@ -236,7 +236,7 @@ html.pear-theme-transitioning .pear-popover {
 /* Toast notification */
 .pear-toast {
   position: fixed;
-  bottom: 92px;
+  bottom: 100px;
   right: 22px;
   z-index: 99995;
   padding: 10px 14px;
@@ -573,7 +573,6 @@ ytmusic-player-bar .volume-slider {
 }
 
 /* Visual plugin CSS hooks */
-html.pear-blur-navbar ytmusic-nav-bar,
 html.pear-blur-navbar #nav-bar-background.ytmusic-app-layout {
   background: var(--pear-blur-nav-bg) !important;
   backdrop-filter: blur(18px) saturate(135%) !important;
@@ -588,6 +587,10 @@ html.pear-transparent-player #player-bar-background.ytmusic-app-layout {
 
 html.pear-unobtrusive-player ytmusic-player-bar {
   height: 60px !important;
+}
+
+html.pear-unobtrusive-player #pear-visualizer-canvas {
+  bottom: 60px;
 }
 
 html.pear-hide-video #song-video,
@@ -612,12 +615,19 @@ html.pear-album-theme ytmusic-player-bar {
 
 html.pear-perf-mode *,
 html.pear-perf-mode *::before,
-html.pear-perf-mode *::after,
+html.pear-perf-mode *::after {
+  animation-play-state: paused !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
 html.pear-hidden *,
 html.pear-hidden *::before,
 html.pear-hidden *::after {
-  animation-duration: 0.001ms !important;
-  transition-duration: 0.001ms !important;
+  animation: none !important;
+  transition: none !important;
   backdrop-filter: none !important;
   box-shadow: none !important;
 }
@@ -1135,7 +1145,8 @@ html.pear-pip-mode.pear-pip-has-video .pear-pip-art-wrap {
   padding: 8px 12px;
   margin-bottom: 10px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--pear-widget-bg);
+  color: var(--pear-widget-text);
   border: 1px solid var(--pear-border);
 }
 

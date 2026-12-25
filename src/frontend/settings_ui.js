@@ -16,8 +16,16 @@
     lastFocused: null,
     lastDarkThemeId: null,
     lastLang: null,
+    eqTimer: null,
+    histTimer: null,
     docKeyHandlerBound: false,
   };
+
+  function sendIpc(payload) {
+    if (typeof __pearInternalPostIpc === "function") {
+      __pearInternalPostIpc(payload);
+    }
+  }
 
   function isRu() {
     return Boolean(state.bootstrap && state.bootstrap.lang === "ru");
@@ -202,16 +210,29 @@
     if (e.shiftKey) parts.push("Shift");
     if (e.altKey) parts.push("Alt");
     if (e.metaKey) parts.push("Super");
-    const rawKey = e.key || "";
-    const lower = rawKey.toLowerCase();
-    if (["control", "shift", "alt", "meta"].includes(lower)) return "";
-    let keyName = rawKey;
-    if (lower === " ") keyName = "Space";
-    else if (lower === "arrowleft") keyName = "Left";
-    else if (lower === "arrowright") keyName = "Right";
-    else if (lower === "arrowup") keyName = "Up";
-    else if (lower === "arrowdown") keyName = "Down";
-    else if (rawKey.length === 1) keyName = rawKey.toUpperCase();
+    const code = e.code || "";
+    let keyName = "";
+    if (/^Key[A-Z]$/.test(code)) keyName = code.slice(3);
+    else if (/^Digit[0-9]$/.test(code)) keyName = code.slice(5);
+    else if (/^F([1-9]|1[0-2])$/.test(code)) keyName = code;
+    else if (code === "Space") keyName = "Space";
+    else if (code === "ArrowLeft") keyName = "Left";
+    else if (code === "ArrowRight") keyName = "Right";
+    else if (code === "ArrowUp") keyName = "Up";
+    else if (code === "ArrowDown") keyName = "Down";
+    else {
+      const rawKey = e.key || "";
+      const lower = rawKey.toLowerCase();
+      if (["control", "shift", "alt", "meta"].includes(lower)) return "";
+      keyName = rawKey;
+      if (lower === " ") keyName = "Space";
+      else if (lower === "arrowleft") keyName = "Left";
+      else if (lower === "arrowright") keyName = "Right";
+      else if (lower === "arrowup") keyName = "Up";
+      else if (lower === "arrowdown") keyName = "Down";
+      else if (rawKey.length === 1) keyName = rawKey.toUpperCase();
+    }
+    if (!keyName) return "";
     parts.push(keyName);
     return parts.join("+");
   }
@@ -303,7 +324,10 @@
     "local-history",
     "quick-track-actions",
     "auto-confirm-when-paused",
-    "playlist-search",
+    "auth-proxy-adapter",
+    "tuna-obs",
+    "lumiastream",
+    "precise-volume",
   ]);
 
   const EQ_PRESET_LABELS_RU = {
@@ -426,11 +450,6 @@
       const box = el("div", "pear-subconfig");
       const globalMap = pCfg.global || {};
       const localMap = pCfg.local || {};
-      box.appendChild(
-        createLabeledToggle(L("Перехватывать системные медиа-клавиши", "Override Media Keys"), Boolean(pCfg.overrideMediaKeys), (v) => {
-          patchFn({ overrideMediaKeys: v });
-        })
-      );
       const grid = el("div", "pear-form-grid");
       grid.appendChild(createKeyCaptureField(L("Глобально: Пауза / Пуск", "Global: Play / Pause"), globalMap.playPause, (val) => patchFn({ global: { playPause: val } })));
       grid.appendChild(createKeyCaptureField(L("В окне: Пауза / Пуск", "In-App: Play / Pause"), localMap.playPause, (val) => patchFn({ local: { playPause: val } })));
@@ -503,16 +522,28 @@
       grid.appendChild(authField);
       box.appendChild(grid);
 
+      const apiHostClean = (pCfg.hostname || "127.0.0.1").trim().replace(/^\[|\]$/g, "").toLowerCase();
+      if (apiHostClean && apiHostClean !== "127.0.0.1" && apiHostClean !== "localhost" && apiHostClean !== "::1") {
+        box.appendChild(el(
+          "div",
+          "pear-status-banner pear-status-banner--error",
+          L(
+            "Внимание: не-локальный адрес использует незашифрованный HTTP. Используйте только в доверенной сети или через TLS-прокси.",
+            "Warning: non-loopback host uses plaintext HTTP. Use only on a trusted LAN or behind a TLS reverse proxy."
+          )
+        ));
+      }
+
       const actionsRow = el("div", "pear-inline-row");
       const copyTokBtn = el("button", "pear-btn pear-btn--primary", L("Копировать Bearer-токен", "Copy Bearer Token"));
       copyTokBtn.type = "button";
       copyTokBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "copyApiToken", client_id: "pear-ui-client" });
+        sendIpc({ type: "copyApiToken", client_id: "pear-ui-client" });
       });
       const clearCliBtn = el("button", "pear-btn", L("Отозвать всех клиентов", "Revoke All Clients"));
       clearCliBtn.type = "button";
       clearCliBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "clearApiClients" });
+        sendIpc({ type: "clearApiClients" });
       });
       actionsRow.appendChild(copyTokBtn);
       actionsRow.appendChild(clearCliBtn);
@@ -527,7 +558,7 @@
           rev.type = "button";
           rev.setAttribute("aria-label", L("Отозвать ", "Revoke ") + cid);
           rev.addEventListener("click", () => {
-            if (state.ctrl) state.ctrl.postIpc({ type: "revokeApiClient", client_id: cid });
+            sendIpc({ type: "revokeApiClient", client_id: cid });
           });
           chip.appendChild(rev);
           cliWrap.appendChild(chip);
@@ -540,18 +571,27 @@
     if (plugin.id === "mcp-server") {
       const box = el("div", "pear-subconfig");
       const mcpStatus = getRuntimeStatus().mcpServer || {};
-      const host = (pCfg.hostname || "127.0.0.1").trim() || "127.0.0.1";
-      const cleanHost = host.replace(/^\[|\]$/g, "");
-      const lowerHost = cleanHost.toLowerCase();
-      const isLoopback = lowerHost === "127.0.0.1" || lowerHost === "localhost" || lowerHost === "::1";
-      const connectHost = (!cleanHost || cleanHost === "0.0.0.0")
-        ? "127.0.0.1"
-        : (cleanHost === "::" || cleanHost === "::1"
-          ? "[::1]"
-          : (cleanHost.includes(":") ? `[${cleanHost}]` : cleanHost));
-      const port = Math.max(1024, Math.min(65535, Math.round(Number(pCfg.port || 26539))));
-      const endpointUrl = `http://${connectHost}:${port}/mcp`;
-      const effectiveAuthRequired = Boolean(pCfg.authRequired) || !isLoopback;
+      const computeMcpMeta = (hRaw, pRaw, authReq) => {
+        const h = (hRaw || "127.0.0.1").trim() || "127.0.0.1";
+        const ch = h.replace(/^\[|\]$/g, "");
+        const lh = ch.toLowerCase();
+        const loopback = lh === "127.0.0.1" || lh === "localhost" || lh === "::1";
+        const connectH = (!ch || ch === "0.0.0.0")
+          ? "127.0.0.1"
+          : (ch === "::" || ch === "::1"
+            ? "[::1]"
+            : (ch.includes(":") ? `[${ch}]` : ch));
+        const p = Math.max(1024, Math.min(65535, Math.round(Number(pRaw || 26539))));
+        return {
+          host: h,
+          port: p,
+          isLoopback: loopback,
+          endpointUrl: `http://${connectH}:${p}/mcp`,
+          effectiveAuthRequired: Boolean(authReq) || !loopback,
+        };
+      };
+      const initMeta = computeMcpMeta(pCfg.hostname, pCfg.port, pCfg.authRequired);
+      let currentEndpointUrl = initMeta.endpointUrl;
 
       const banner = el(
         "div",
@@ -565,14 +605,45 @@
           : (pCfg.enabled ? L("Запуск MCP-сервера...", "Starting MCP server...") : L("MCP-сервер остановлен", "MCP server stopped")));
       box.appendChild(banner);
 
+      const tlsWarn = el(
+        "div",
+        "pear-status-banner pear-status-banner--error",
+        L(
+          "Внимание: не-локальный адрес использует незашифрованный HTTP. Bearer-токен и трафик не шифруются без TLS-прокси.",
+          "Warning: non-loopback host uses plaintext HTTP. Bearer tokens and traffic are unencrypted without a TLS proxy."
+        )
+      );
+      tlsWarn.style.display = initMeta.isLoopback ? "none" : "";
+      box.appendChild(tlsWarn);
+
+      const preview = el("pre", "pear-code-block");
+      preview.id = "pear-mcp-code-preview";
+      const updatePreview = (hVal, pVal, authVal) => {
+        const meta = computeMcpMeta(hVal, pVal, authVal);
+        currentEndpointUrl = meta.endpointUrl;
+        tlsWarn.style.display = meta.isLoopback ? "none" : "";
+        preview.textContent = JSON.stringify({
+          mcpServers: {
+            ripepear: meta.effectiveAuthRequired
+              ? { url: meta.endpointUrl, headers: { Authorization: "Bearer <Copy Bearer Token>" } }
+              : { url: meta.endpointUrl },
+            "ripepear-stdio": {
+              command: "ripepear.exe",
+              args: ["--mcp-stdio"],
+            },
+          },
+        }, null, 2);
+      };
+
       const grid = el("div", "pear-form-grid");
       const hostField = el("div", "pear-field");
       hostField.appendChild(el("span", "", L("Адрес (Hostname)", "Hostname")));
       const hostIn = el("input", "pear-input");
-      hostIn.value = host;
+      hostIn.value = initMeta.host;
       hostIn.addEventListener("change", () => {
-        patchFn({ hostname: hostIn.value.trim() || "127.0.0.1" });
-        renderBody();
+        const nextHost = hostIn.value.trim() || "127.0.0.1";
+        patchFn({ hostname: nextHost });
+        updatePreview(nextHost, portIn.value, pCfg.authRequired);
       });
       hostField.appendChild(hostIn);
       grid.appendChild(hostField);
@@ -584,12 +655,12 @@
       portIn.min = "1024";
       portIn.max = "65535";
       portIn.step = "1";
-      portIn.value = String(port);
+      portIn.value = String(initMeta.port);
       portIn.addEventListener("change", () => {
         const val = Math.max(1024, Math.min(65535, Math.round(Number(portIn.value) || 26539)));
         portIn.value = String(val);
         patchFn({ port: val });
-        renderBody();
+        updatePreview(hostIn.value, val, pCfg.authRequired);
       });
       portField.appendChild(portIn);
       grid.appendChild(portField);
@@ -601,7 +672,7 @@
           Boolean(pCfg.authRequired),
           (v) => {
             patchFn({ authRequired: v });
-            renderBody();
+            updatePreview(hostIn.value, portIn.value, v);
           }
         )
       );
@@ -610,19 +681,19 @@
       const copyCfgBtn = el("button", "pear-btn pear-btn--primary", L("Копировать JSON-конфиг MCP", "Copy MCP Config JSON"));
       copyCfgBtn.type = "button";
       copyCfgBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "copyMcpConfig" });
+        sendIpc({ type: "copyMcpConfig" });
       });
       const copyTokBtn = el("button", "pear-btn", L("Копировать токен", "Copy Bearer Token"));
       copyTokBtn.type = "button";
       copyTokBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "copyMcpToken" });
+        sendIpc({ type: "copyMcpToken" });
       });
       const copyUrlBtn = el("button", "pear-btn", L("Копировать URL", "Copy Endpoint URL"));
       copyUrlBtn.type = "button";
       copyUrlBtn.addEventListener("click", () => {
         if (state.ctrl) {
-          state.ctrl.copyText(endpointUrl);
-          state.ctrl.showToast(L("Скопировано: ", "Copied ") + endpointUrl, 2000);
+          state.ctrl.copyText(currentEndpointUrl);
+          state.ctrl.showToast(L("Скопировано: ", "Copied ") + currentEndpointUrl, 2000);
         }
       });
       actionsRow.appendChild(copyCfgBtn);
@@ -630,18 +701,7 @@
       actionsRow.appendChild(copyUrlBtn);
       box.appendChild(actionsRow);
 
-      const preview = el("pre", "pear-code-block");
-      preview.textContent = JSON.stringify({
-        mcpServers: {
-          "pear-desktop": effectiveAuthRequired
-            ? { url: endpointUrl, headers: { Authorization: "Bearer <Copy Bearer Token>" } }
-            : { url: endpointUrl },
-          "pear-desktop-stdio": {
-            command: "ripepear.exe",
-            args: ["--mcp-stdio"],
-          },
-        },
-      }, null, 2);
+      updatePreview(initMeta.host, initMeta.port, pCfg.authRequired);
       box.appendChild(preview);
 
       box.appendChild(
@@ -706,11 +766,10 @@
       const grid = el("div", "pear-eq-grid");
       const sliders = [];
       const readouts = [];
-      let eqTimer = null;
       const flushEq = (presetName) => {
-        if (eqTimer) {
-          clearTimeout(eqTimer);
-          eqTimer = null;
+        if (state.eqTimer) {
+          clearTimeout(state.eqTimer);
+          state.eqTimer = null;
         }
         const patch = { bands: bands.slice(), preampDb };
         if (presetName !== undefined) patch.preset = presetName;
@@ -753,8 +812,8 @@
         preampDb = Number(preampSlider.value);
         preampLabel.textContent = `${L("Предусиление", "Preamp")}: ${preampDb >= 0 ? "+" : ""}${preampDb} dB`;
         syncLive();
-        clearTimeout(eqTimer);
-        eqTimer = setTimeout(() => flushEq(undefined), 180);
+        clearTimeout(state.eqTimer);
+        state.eqTimer = setTimeout(() => flushEq(undefined), 180);
       });
       preampSlider.addEventListener("change", () => flushEq(undefined));
 
@@ -773,8 +832,8 @@
           valSpan.textContent = (bands[idx] > 0 ? "+" : "") + String(bands[idx]);
           presetSel.value = "";
           syncLive();
-          clearTimeout(eqTimer);
-          eqTimer = setTimeout(() => flushEq(""), 180);
+          clearTimeout(state.eqTimer);
+          state.eqTimer = setTimeout(() => flushEq(""), 180);
         });
         slider.addEventListener("change", () => flushEq(""));
         sliders.push(slider);
@@ -822,7 +881,6 @@
       box.appendChild(pctField);
 
       box.appendChild(createLabeledToggle(L("Скробблить подкасты и видео", "Scrobble non-music / podcasts"), Boolean(pCfg.scrobbleOtherMedia), (v) => patchFn({ scrobbleOtherMedia: v })));
-      box.appendChild(createLabeledToggle(L("Очищать лишние пометки в названиях", "Clean alternative titles"), pCfg.alternativeTitles !== false, (v) => patchFn({ alternativeTitles: v })));
       box.appendChild(createLabeledToggle(L("Включить Last.fm", "Last.fm Enabled"), Boolean(lfm.enabled), (v) => patchFn({ scrobblers: { lastfm: { enabled: v } } })));
 
       const lfmGrid = el("div", "pear-form-grid");
@@ -874,12 +932,12 @@
       const startAuthBtn = el("button", "pear-btn pear-btn--primary", L("Подключить Last.fm", "Connect Last.fm"));
       startAuthBtn.type = "button";
       startAuthBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "lastFmStartAuth" });
+        sendIpc({ type: "lastFmStartAuth" });
       });
       const finishAuthBtn = el("button", "pear-btn", L("Завершить вход", "Complete Auth"));
       finishAuthBtn.type = "button";
       finishAuthBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "lastFmFinishAuth" });
+        sendIpc({ type: "lastFmFinishAuth" });
       });
       const skBadge = el("span", "pear-meta-tag", lfm.hasSessionKey ? L("Подключено", "Connected") : L("Не подключено", "Not connected"));
       oauthRow.appendChild(startAuthBtn);
@@ -959,12 +1017,13 @@
       const dirRow = el("div", "pear-inline-row");
       const dirIn = el("input", "pear-input");
       dirIn.style.flex = "1";
+      dirIn.readOnly = true;
+      dirIn.placeholder = L("Выберите папку через «Обзор...»", "Choose folder via Browse...");
       dirIn.value = pCfg.downloadFolder || "";
-      dirIn.addEventListener("change", () => patchFn({ downloadFolder: dirIn.value.trim() }));
       const browseBtn = el("button", "pear-btn", L("Обзор...", "Browse..."));
       browseBtn.type = "button";
       browseBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "pickDownloadFolder" });
+        sendIpc({ type: "pickDownloadFolder" });
       });
       dirRow.appendChild(dirIn);
       dirRow.appendChild(browseBtn);
@@ -1007,7 +1066,6 @@
         (v) => patchFn({ autoOpenPanel: v })
       ));
       box.appendChild(createLabeledToggle(L("Показывать таймкоды [мм:сс]", "Show time codes [mm:ss]"), Boolean(pCfg.showTimeCodes), (v) => patchFn({ showTimeCodes: v })));
-      box.appendChild(createLabeledToggle(L("Точная синхронизация", "Precise timing"), pCfg.preciseTiming !== false, (v) => patchFn({ preciseTiming: v })));
       box.appendChild(createLabeledToggle(L("Показывать обычный текст, если нет синхронного", "Show plain lyrics fallback"), pCfg.showLyricsEvenIfInexact !== false, (v) => patchFn({ showLyricsEvenIfInexact: v })));
 
       const apiField = el("div", "pear-field");
@@ -1229,7 +1287,7 @@
       btn.type = "button";
       btn.addEventListener("click", () => {
         const cur = Boolean(getRuntimeStatus().miniPlayerActive);
-        if (state.ctrl) state.ctrl.postIpc({ type: "setMiniPlayer", enabled: !cur });
+        sendIpc({ type: "setMiniPlayer", enabled: !cur });
       });
       box.appendChild(btn);
       return box;
@@ -1294,7 +1352,12 @@
         const sid = devSel.value || "default";
         const label = devSel.options[devSel.selectedIndex] ? devSel.options[devSel.selectedIndex].text : sid;
         const entry = { label, preset: preSel.value, bands: presets[preSel.value] || [] };
-        if (volIn.value.trim() !== "") entry.volume = Math.max(0, Math.min(100, Number(volIn.value)));
+        if (volIn.value.trim() !== "") {
+          const parsedVol = Number(volIn.value);
+          if (Number.isFinite(parsedVol)) {
+            entry.volume = Math.max(0, Math.min(100, parsedVol));
+          }
+        }
         profiles[sid] = entry;
         patchFn({ profiles });
         renderBody();
@@ -1410,20 +1473,23 @@
       filterIn.style.flex = "1";
       filterIn.placeholder = L("Поиск по истории...", "Filter history...");
       filterIn.addEventListener("input", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "requestHistory", query: filterIn.value, limit: 80 });
+        clearTimeout(state.histTimer);
+        state.histTimer = setTimeout(() => {
+          sendIpc({ type: "requestHistory", query: filterIn.value, limit: 80 });
+        }, 150);
       });
       for (const fmt of ["json", "csv", "m3u"]) {
         const expBtn = el("button", "pear-btn", L("Экспорт ", "Export ") + fmt.toUpperCase());
         expBtn.type = "button";
         expBtn.addEventListener("click", () => {
-          if (state.ctrl) state.ctrl.postIpc({ type: "exportHistory", format: fmt });
+          sendIpc({ type: "exportHistory", format: fmt });
         });
         tools.appendChild(expBtn);
       }
       const clrBtn = el("button", "pear-btn", L("Очистить", "Clear"));
       clrBtn.type = "button";
       clrBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "clearHistory" });
+        sendIpc({ type: "clearHistory" });
       });
       tools.appendChild(filterIn);
       tools.appendChild(clrBtn);
@@ -1434,9 +1500,7 @@
       renderHistoryListInto(histList, getRuntimeStatus().history);
       box.appendChild(histList);
 
-      if (state.ctrl) {
-        state.ctrl.postIpc({ type: "requestHistory", query: "", limit: 80 });
-      }
+      sendIpc({ type: "requestHistory", query: "", limit: 80 });
       return box;
     }
 
@@ -1459,9 +1523,91 @@
       return box;
     }
 
-    if (plugin.id === "playlist-search") {
+    if (plugin.id === "auth-proxy-adapter") {
       const box = el("div", "pear-subconfig");
-      box.appendChild(el("div", "pear-card-desc", L("Добавляет строку фильтра на страницы плейлистов и понравившихся треков.", "Adds a live filter bar to playlist and Liked Music shelves.")));
+      const field = el("div", "pear-field");
+      field.appendChild(el("span", "", L("HTTP / SOCKS5 прокси", "HTTP / SOCKS5 Proxy URL")));
+      const input = el("input", "pear-input");
+      input.placeholder = "http://127.0.0.1:8080";
+      input.value = pCfg.proxy || "";
+      input.addEventListener("change", () => patchFn({ proxy: input.value.trim() }));
+      field.appendChild(input);
+      box.appendChild(field);
+      box.appendChild(el("div", "pear-card-desc", L(
+        "Изменения прокси применяются после перезапуска RipePear.",
+        "Proxy changes take effect after restarting RipePear."
+      )));
+      return box;
+    }
+
+    if (plugin.id === "tuna-obs") {
+      const box = el("div", "pear-subconfig");
+      const grid = el("div", "pear-form-grid");
+      const hostField = el("div", "pear-field");
+      hostField.appendChild(el("span", "", L("Локальный адрес (loopback)", "Host (loopback only)")));
+      const hostIn = el("input", "pear-input");
+      hostIn.value = pCfg.host || "127.0.0.1";
+      hostIn.addEventListener("change", () => patchFn({ host: hostIn.value.trim() || "127.0.0.1" }));
+      hostField.appendChild(hostIn);
+      grid.appendChild(hostField);
+
+      const portField = el("div", "pear-field");
+      portField.appendChild(el("span", "", L("Порт Tuna", "Tuna Port")));
+      const portIn = el("input", "pear-input");
+      portIn.type = "number";
+      portIn.min = "1";
+      portIn.max = "65535";
+      portIn.value = String(pCfg.port || 1608);
+      portIn.addEventListener("change", () => {
+        const val = Math.max(1, Math.min(65535, Math.round(Number(portIn.value) || 1608)));
+        portIn.value = String(val);
+        patchFn({ port: val });
+      });
+      portField.appendChild(portIn);
+      grid.appendChild(portField);
+      box.appendChild(grid);
+      box.appendChild(el("div", "pear-card-desc", L(
+        "Поддерживаются только локальные адреса (127.0.0.1, localhost, ::1).",
+        "Only loopback hosts (127.0.0.1, localhost, ::1) are allowed."
+      )));
+      return box;
+    }
+
+    if (plugin.id === "lumiastream") {
+      const box = el("div", "pear-subconfig");
+      const field = el("div", "pear-field");
+      field.appendChild(el("span", "", L("URL Lumia Stream (loopback)", "Lumia Stream Endpoint (loopback only)")));
+      const input = el("input", "pear-input");
+      input.placeholder = "http://127.0.0.1:39231/api/send";
+      input.value = pCfg.endpoint || "http://127.0.0.1:39231/api/send";
+      input.addEventListener("change", () => patchFn({ endpoint: input.value.trim() || "http://127.0.0.1:39231/api/send" }));
+      field.appendChild(input);
+      box.appendChild(field);
+      box.appendChild(el("div", "pear-card-desc", L(
+        "Из соображений безопасности разрешён только локальный HTTP-адрес (loopback).",
+        "For security, only loopback HTTP endpoints are allowed."
+      )));
+      return box;
+    }
+
+    if (plugin.id === "precise-volume") {
+      const box = el("div", "pear-subconfig");
+      const stepVal = Math.max(1, Math.min(20, Number(pCfg.steps || 2)));
+      const field = el("div", "pear-field");
+      const lbl = el("span", "", L(`Шаг колеса мыши: ${stepVal}%`, `Wheel Step: ${stepVal}%`));
+      const slider = el("input");
+      slider.type = "range";
+      slider.min = "1";
+      slider.max = "20";
+      slider.step = "1";
+      slider.value = String(stepVal);
+      slider.addEventListener("input", () => {
+        lbl.textContent = L(`Шаг колеса мыши: ${slider.value}%`, `Wheel Step: ${slider.value}%`);
+      });
+      slider.addEventListener("change", () => patchFn({ steps: Math.max(1, Math.min(20, Number(slider.value) || 2)) }));
+      field.appendChild(lbl);
+      field.appendChild(slider);
+      box.appendChild(field);
       return box;
     }
 
@@ -1603,9 +1749,7 @@
         state.bootstrap.config.plugins[plugin.id].enabled = next;
         if (next && hasConfig) state.expandedPlugins.add(plugin.id);
         else state.expandedPlugins.delete(plugin.id);
-        if (state.ctrl) {
-          state.ctrl.postIpc({ type: "setPluginEnabled", plugin_id: plugin.id, enabled: next });
-        }
+        sendIpc({ type: "setPluginEnabled", plugin_id: plugin.id, enabled: next });
         renderBody();
       }, L("Переключить ", "Toggle ") + plugin.name);
       toggle.setAttribute("data-pear-focus", "toggle:" + plugin.id);
@@ -1621,9 +1765,7 @@
             state.bootstrap.config.plugins[plugin.id] = { enabled: true };
           }
           deepMerge(state.bootstrap.config.plugins[plugin.id], patch);
-          if (state.ctrl) {
-            state.ctrl.postIpc({ type: "updatePluginConfig", plugin_id: plugin.id, patch });
-          }
+          sendIpc({ type: "updatePluginConfig", plugin_id: plugin.id, patch });
         });
         if (sub) card.appendChild(sub);
       }
@@ -1657,7 +1799,7 @@
             customSet(opts, next);
           } else {
             opts[key] = next;
-            if (state.ctrl) state.ctrl.postIpc({ type: "setAppOption", key, value: next });
+            sendIpc({ type: "setAppOption", key, value: next });
           }
         }, title)
       );
@@ -1682,7 +1824,7 @@
       sel.addEventListener("change", () => {
         const nextVal = key === "language" && !sel.value ? null : sel.value;
         opts[key] = nextVal;
-        if (state.ctrl) state.ctrl.postIpc({ type: "setAppOption", key, value: nextVal });
+        sendIpc({ type: "setAppOption", key, value: nextVal });
       });
       row.appendChild(info);
       row.appendChild(sel);
@@ -1697,14 +1839,14 @@
       info.appendChild(el("div", "pear-card-title", title));
       info.appendChild(el("div", "pear-card-desc", desc));
       const input = el("input", "pear-input");
-      input.style.width = "220px";
+      input.style.width = "min(220px, 100%)";
       input.placeholder = placeholder;
       input.value = opts[key] || "";
       input.addEventListener("change", () => {
         const trimmed = input.value.trim();
         const nextVal = key === "customWindowTitle" && !trimmed ? null : trimmed;
         opts[key] = nextVal;
-        if (state.ctrl) state.ctrl.postIpc({ type: "setAppOption", key, value: nextVal });
+        sendIpc({ type: "setAppOption", key, value: nextVal });
       });
       row.appendChild(info);
       row.appendChild(input);
@@ -1722,12 +1864,10 @@
         (o) => o.appVisible === false,
         (o, next) => {
           o.appVisible = !next;
-          if (state.ctrl) {
-            state.ctrl.postIpc({ type: "setAppOption", key: "appVisible", value: !next });
-            if (next && !o.tray) {
-              o.tray = true;
-              state.ctrl.postIpc({ type: "setAppOption", key: "tray", value: true });
-            }
+          sendIpc({ type: "setAppOption", key: "appVisible", value: !next });
+          if (next && !o.tray) {
+            o.tray = true;
+            sendIpc({ type: "setAppOption", key: "tray", value: true });
           }
         }
       ),
@@ -1799,7 +1939,7 @@
       if (!opts.themes) opts.themes = [];
       opts.themes = opts.themes.filter((p) => !(typeof p === "string" && p.startsWith("builtin:")));
       if (idOrNull) opts.themes.unshift("builtin:" + idOrNull);
-      if (state.ctrl) state.ctrl.postIpc({ type: "setBuiltinTheme", id: idOrNull || null });
+      sendIpc({ type: "setBuiltinTheme", id: idOrNull || null });
       renderBody();
     };
 
@@ -1884,7 +2024,7 @@
     const addBtn = el("button", "pear-btn pear-btn--primary", t("settings.add_css", L("Добавить CSS-файл", "Add CSS File")));
     addBtn.type = "button";
     addBtn.addEventListener("click", () => {
-      if (state.ctrl) state.ctrl.postIpc({ type: "addThemeFile" });
+      sendIpc({ type: "addThemeFile" });
     });
     row.appendChild(info);
     row.appendChild(addBtn);
@@ -1899,7 +2039,7 @@
       const rm = el("button", "pear-btn", t("settings.remove", L("Удалить", "Remove")));
       rm.type = "button";
       rm.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "removeThemeFile", path });
+        sendIpc({ type: "removeThemeFile", path });
       });
       r.appendChild(rm);
       card.appendChild(r);
@@ -1947,7 +2087,7 @@
     checkBtn.type = "button";
     checkBtn.disabled = Boolean(updState.checking);
     checkBtn.addEventListener("click", () => {
-      if (state.ctrl) state.ctrl.postIpc({ type: "checkForUpdates" });
+      sendIpc({ type: "checkForUpdates" });
     });
     updActions.appendChild(checkBtn);
 
@@ -1955,7 +2095,7 @@
       const instBtn = el("button", "pear-btn pear-btn--primary", L("Обновить и перезапустить", "Update & Restart"));
       instBtn.type = "button";
       instBtn.addEventListener("click", () => {
-        if (state.ctrl) state.ctrl.postIpc({ type: "installUpdate", download_url: updState.available.downloadUrl });
+        sendIpc({ type: "installUpdate", download_url: updState.available.downloadUrl });
       });
       updActions.appendChild(instBtn);
     }
@@ -2004,6 +2144,14 @@
 
   function renderBody(resetScroll) {
     if (!state.overlay) return;
+    if (state.eqTimer) {
+      clearTimeout(state.eqTimer);
+      state.eqTimer = null;
+    }
+    if (state.histTimer) {
+      clearTimeout(state.histTimer);
+      state.histTimer = null;
+    }
     const body = state.overlay.querySelector(".pear-modal-body");
     if (!body) return;
     const prevScrollTop = resetScroll ? 0 : body.scrollTop;
@@ -2159,6 +2307,23 @@
       const targetTag = e.target && e.target.tagName;
       const inEditable = targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT";
       const onInteractive = inEditable || targetTag === "BUTTON" || targetTag === "A";
+      if (e.type === "keydown" && e.key === "Tab") {
+        const focusables = Array.from(
+          modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')
+        ).filter((node) => node.offsetParent !== null);
+        if (focusables.length) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
       if (e.type === "keydown" && e.key === "Escape") {
         e.preventDefault();
         window.__PEAR_SETTINGS__.close();
@@ -2321,6 +2486,9 @@
       state.lastLang = bootstrap && bootstrap.lang;
     },
     open() {
+      const rtStatus = getRuntimeStatus();
+      if (rtStatus.miniPlayerActive) sendIpc({ type: "setMiniPlayer", enabled: false });
+      if (rtStatus.pipModeActive) sendIpc({ type: "setPipMode", enabled: false });
       state.cachedAudioDevices = null;
       state.lastFocused = document.activeElement;
       ensureModal();
@@ -2335,6 +2503,14 @@
       }
     },
     close() {
+      if (state.eqTimer) {
+        clearTimeout(state.eqTimer);
+        state.eqTimer = null;
+      }
+      if (state.histTimer) {
+        clearTimeout(state.histTimer);
+        state.histTimer = null;
+      }
       if (state.overlay) {
         state.overlay.classList.add("hidden");
         const body = state.overlay.querySelector(".pear-modal-body");
@@ -2349,12 +2525,18 @@
       state.lastFocused = null;
     },
     refresh(nextBootstrap) {
+      let langChanged = false;
       if (nextBootstrap && typeof nextBootstrap === "object") {
+        if (nextBootstrap.lang && nextBootstrap.lang !== state.lastLang) {
+          langChanged = true;
+          state.lastLang = nextBootstrap.lang;
+        }
         state.bootstrap = nextBootstrap;
       }
       if (state.overlay && !state.overlay.classList.contains("hidden")) {
         const active = document.activeElement;
         if (
+          !langChanged &&
           active &&
           state.overlay.contains(active) &&
           (active.tagName === "INPUT" || active.tagName === "SELECT" || active.tagName === "TEXTAREA")

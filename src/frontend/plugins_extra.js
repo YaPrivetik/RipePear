@@ -29,6 +29,12 @@
     return (rt && rt.ctrl) || window.__PEAR_CONTROL__ || null;
   }
 
+  function sendIpc(payload) {
+    if (typeof __pearInternalPostIpc === "function") {
+      __pearInternalPostIpc(payload);
+    }
+  }
+
   function isRu() {
     const ctrl = getCtrl();
     const st = ctrl && ctrl.getState ? ctrl.getState() : null;
@@ -97,7 +103,10 @@
     }
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && activePopover) closePopover();
+    if (e.key === "Escape" && activePopover) {
+      e.stopImmediatePropagation();
+      closePopover();
+    }
   });
 
   function togglePopover(ownerId, anchorEl, buildFn) {
@@ -137,6 +146,7 @@
   }
 
   function setSleepPillVisual(text, progress) {
+    if (document.hidden) return;
     const btn = document.getElementById("pear-sleep-pill");
     if (!btn) return;
     const lbl = btn.querySelector(".pear-sleep-lbl");
@@ -154,6 +164,7 @@
       const v = document.querySelector("video");
       if (v) v.volume = sleepState.preFadeVol;
     }
+    window.__PEAR_INTERNAL_FADE__ = false;
     sleepState.mode = "off";
     sleepState.endAtMs = 0;
     sleepState.totalMs = 0;
@@ -200,6 +211,7 @@
         const v = document.querySelector("video");
         if (v) {
           if (sleepState.preFadeVol === null) sleepState.preFadeVol = v.volume;
+          window.__PEAR_INTERNAL_FADE__ = true;
           v.volume = Math.max(0.02, sleepState.preFadeVol * (remMs / 10_000));
         }
       }
@@ -244,7 +256,7 @@
         if (e.button !== 0) return;
         if (e.target && e.target.closest && e.target.closest("button, input, a, select, .pear-resize-handle")) return;
         e.preventDefault();
-        if (ctrl) ctrl.postIpc({ type: "dragWindow" });
+        sendIpc({ type: "dragWindow" });
       });
 
       for (const dir of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
@@ -255,7 +267,7 @@
           if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
-          if (ctrl) ctrl.postIpc({ type: "dragResizeWindow", direction: dir });
+          sendIpc({ type: "dragResizeWindow", direction: dir });
         });
         root.appendChild(handle);
       }
@@ -264,6 +276,8 @@
       const art = el("img", "pear-mini-art");
       art.id = "pear-mini-art";
       art.alt = "Album art";
+      art.onerror = () => { art.style.opacity = "0"; };
+      art.onload = () => { art.style.opacity = "1"; };
 
       const meta = el("div", "pear-mini-meta");
       const titleEl = el("div", "pear-mini-title", L("Ничего не играет", "Nothing playing"));
@@ -299,7 +313,7 @@
       expandBtn.setAttribute("aria-label", expandBtn.title);
       expandBtn.appendChild(makeSvg(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"], "pear-pill-ico"));
       expandBtn.addEventListener("click", () => {
-        if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: false });
+        sendIpc({ type: "setMiniPlayer", enabled: false });
       });
 
       controls.appendChild(prevBtn);
@@ -354,8 +368,18 @@
     const titleEl = document.getElementById("pear-mini-title");
     const artistEl = document.getElementById("pear-mini-artist");
     if (song) {
-      if (art && song.imageSrc) art.src = song.imageSrc;
-      if (titleEl) titleEl.textContent = song.title || "Unknown Track";
+      if (art) {
+        if (song.imageSrc) {
+          if (art.getAttribute("src") !== song.imageSrc) {
+            art.style.opacity = "1";
+            art.src = song.imageSrc;
+          }
+        } else {
+          art.removeAttribute("src");
+          art.style.opacity = "0";
+        }
+      }
+      if (titleEl) titleEl.textContent = song.title || L("Неизвестный трек", "Unknown Track");
       if (artistEl) artistEl.textContent = song.artist || "YouTube Music";
     }
     const v = document.querySelector("video");
@@ -375,14 +399,20 @@
           );
         }
       }
-      if (vol) vol.value = String(Math.round((v.volume || 0) * 100));
+      if (vol) {
+        const plugins = getPlugins();
+        const lin = (plugins && typeof plugins.invertVolumeCurve === "function")
+          ? plugins.invertVolumeCurve(v.volume || 0)
+          : (v.volume || 0);
+        vol.value = String(Math.round(Math.max(0, Math.min(1, lin)) * 100));
+      }
     }
   }
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && document.documentElement && document.documentElement.classList.contains("pear-mini-player")) {
-      const ctrl = getCtrl();
-      if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: false });
+      e.stopImmediatePropagation();
+      sendIpc({ type: "setMiniPlayer", enabled: false });
     }
   });
 
@@ -455,17 +485,24 @@
   // =========================================================================
   // 4. Audio Profiles per Device
   // =========================================================================
-  let lastAppliedProfileSink = "";
+  let lastAppliedProfileSig = "";
 
   function applyAudioProfileForActiveDevice(force) {
-    if (!isEnabled("audio-profiles")) return;
+    if (!isEnabled("audio-profiles")) {
+      lastAppliedProfileSig = "";
+      return;
+    }
     const cfg = pCfg("audio-profiles");
     const profiles = cfg.profiles && typeof cfg.profiles === "object" ? cfg.profiles : {};
     const sinkId = isEnabled("custom-output-device") ? (pCfg("custom-output-device").sinkId || "default") : "default";
-    if (!force && lastAppliedProfileSink === sinkId) return;
     const prof = profiles[sinkId];
-    if (!prof) return;
-    lastAppliedProfileSink = sinkId;
+    if (!prof) {
+      lastAppliedProfileSig = "";
+      return;
+    }
+    const sig = `${sinkId}:${JSON.stringify(prof)}`;
+    if (!force && lastAppliedProfileSig === sig) return;
+    lastAppliedProfileSig = sig;
 
     const ctrl = getCtrl();
     const plugins = getPlugins();
@@ -474,13 +511,11 @@
 
     if (bands && plugins && typeof plugins.setEqualizerLive === "function") {
       plugins.setEqualizerLive(bands, Number(prof.preampDb || 0));
-      if (ctrl) {
-        ctrl.postIpc({
-          type: "updatePluginConfig",
-          plugin_id: "equalizer",
-          patch: { enabled: true, bands, preampDb: Number(prof.preampDb || 0), preset: prof.preset || "" },
-        });
-      }
+      sendIpc({
+        type: "updatePluginConfig",
+        plugin_id: "equalizer",
+        patch: { enabled: true, bands, preampDb: Number(prof.preampDb || 0), preset: prof.preset || "" },
+      });
     }
     if (typeof prof.volume === "number" && Number.isFinite(prof.volume) && ctrl) {
       ctrl.setVolume(Math.max(0, Math.min(100, prof.volume)));
@@ -513,7 +548,7 @@
         run: () => {
           const st = ctrl && ctrl.getState ? ctrl.getState() : null;
           const cur = Boolean(st && st.runtimeStatus && st.runtimeStatus.miniPlayerActive);
-          if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: !cur });
+          sendIpc({ type: "setMiniPlayer", enabled: !cur });
         },
       },
       { label: L("Таймер сна: 15 минут", "Sleep Timer: 15 minutes"), hint: L("Таймер", "Timer"), run: () => startSleepCountdown(15) },
@@ -528,14 +563,12 @@
         label: L(`Пресет эквалайзера: ${name}`, `Equalizer Preset: ${name}`),
         hint: "EQ",
         run: () => {
-          if (ctrl) {
-            ctrl.postIpc({
-              type: "updatePluginConfig",
-              plugin_id: "equalizer",
-              patch: { enabled: true, preset: name, bands },
-            });
-            ctrl.showToast(L(`Пресет EQ: ${name}`, `EQ Preset: ${name}`), 1800);
-          }
+          sendIpc({
+            type: "updatePluginConfig",
+            plugin_id: "equalizer",
+            patch: { enabled: true, preset: name, bands },
+          });
+          if (ctrl) ctrl.showToast(L(`Пресет EQ: ${name}`, `EQ Preset: ${name}`), 1800);
         },
       });
     }
@@ -548,10 +581,8 @@
         label: `${enabled ? L("Выключить", "Disable") : L("Включить", "Enable")}: ${p.name}`,
         hint: p.category,
         run: () => {
-          if (ctrl) {
-            ctrl.postIpc({ type: "setPluginEnabled", plugin_id: p.id, enabled: !enabled });
-            ctrl.showToast(`${p.name}: ${!enabled ? L("вкл", "enabled") : L("выкл", "disabled")}`, 1800);
-          }
+          sendIpc({ type: "setPluginEnabled", plugin_id: p.id, enabled: !enabled });
+          if (ctrl) ctrl.showToast(`${p.name}: ${!enabled ? L("вкл", "enabled") : L("выкл", "disabled")}`, 1800);
         },
       });
     }
@@ -723,7 +754,11 @@
 
   function saveBookmarks(map) {
     try {
-      localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(map));
+      const keys = Object.keys(map || {});
+      const trimmed = keys.length > 50
+        ? Object.fromEntries(keys.slice(-50).map((k) => [k, map[k]]))
+        : map;
+      localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(trimmed));
     } catch (_) {}
   }
 
@@ -755,7 +790,7 @@
   let normBuf = null;
 
   function updateLoudnessNormalization() {
-    if (!isEnabled("loudness-normalization") || document.hidden) return;
+    if (!isEnabled("loudness-normalization")) return;
     const rt = getRuntime();
     if (rt && (rt.fadingOutActive || rt.crossfadeTimer || rt.pendingFadeIn)) return;
     const now = performance.now();
@@ -764,12 +799,13 @@
 
     const plugins = getPlugins();
     const nodes = plugins && typeof plugins.getAudioNodes === "function" ? plugins.getAudioNodes() : null;
-    if (!nodes || !nodes.analyserNode || !nodes.normGainNode || !nodes.audioCtx) return;
+    const tap = nodes && (nodes.normAnalyserNode || nodes.analyserNode);
+    if (!nodes || !tap || !nodes.normGainNode || !nodes.audioCtx) return;
 
-    if (!normBuf || normBuf.length !== nodes.analyserNode.fftSize) {
-      normBuf = new Uint8Array(nodes.analyserNode.fftSize);
+    if (!normBuf || normBuf.length !== tap.fftSize) {
+      normBuf = new Uint8Array(tap.fftSize);
     }
-    nodes.analyserNode.getByteTimeDomainData(normBuf);
+    tap.getByteTimeDomainData(normBuf);
     let sumSq = 0;
     for (let i = 0; i < normBuf.length; i++) {
       const s = (normBuf[i] - 128) / 128;
@@ -874,7 +910,13 @@
       if (existing) existing.remove();
       return;
     }
-    if (existing && existing.parentElement === shelf) return;
+    if (existing && existing.parentElement === shelf) {
+      const existingInput = existing.querySelector("input");
+      if (existingInput && existingInput.value) {
+        applyPlaylistFilter(shelf, existingInput.value);
+      }
+      return;
+    }
     if (existing) existing.remove();
 
     const bar = el("div", "pear-playlist-search-bar");
@@ -1130,16 +1172,16 @@
               [
                 L("Открыть в браузере", "Open in Browser"),
                 () => {
-                  if (song && song.videoId && ctrl) {
-                    ctrl.postIpc({ type: "openExternal", url: `https://music.youtube.com/watch?v=${song.videoId}` });
+                  if (song && song.videoId) {
+                    sendIpc({ type: "openExternal", url: `https://music.youtube.com/watch?v=${song.videoId}` });
                   }
                 },
               ],
               [
                 L("Открыть обложку", "Open Cover Art"),
                 () => {
-                  if (song && song.imageSrc && ctrl) {
-                    ctrl.postIpc({ type: "openExternal", url: song.imageSrc });
+                  if (song && song.imageSrc) {
+                    sendIpc({ type: "openExternal", url: song.imageSrc });
                   }
                 },
               ],
@@ -1181,12 +1223,19 @@
         mpBtn.appendChild(makeSvg(["M3 3h18v18H3z", "M11 11h7v7h-7z"], "pear-pill-ico"));
         mpBtn.appendChild(el("span", "pear-pill-lbl", L("Мини", "Mini")));
         mpBtn.addEventListener("click", () => {
-          if (ctrl) ctrl.postIpc({ type: "setMiniPlayer", enabled: true });
+          sendIpc({ type: "setMiniPlayer", enabled: true });
         });
         wrap.appendChild(mpBtn);
       }
     },
+    checkAutoConfirmDialog,
     onConfig() {
+      if (activePopoverOwner && !isEnabled(activePopoverOwner)) {
+        closePopover();
+      }
+      if (!isEnabled("command-palette")) {
+        closeCommandPalette();
+      }
       if (!isEnabled("sleep-timer") && sleepState.mode !== "off") {
         stopSleepTimer(true);
       }
@@ -1222,6 +1271,11 @@
       }
       resumePromptedForId = "";
       normEmaDb = -16;
+      const plugins = getPlugins();
+      const nodes = plugins && typeof plugins.getAudioNodes === "function" ? plugins.getAudioNodes() : null;
+      if (nodes && nodes.normGainNode && nodes.audioCtx) {
+        nodes.normGainNode.gain.setTargetAtTime(1.0, nodes.audioCtx.currentTime, 0.05);
+      }
       renderAbProgressMarker();
       renderMiniPlayerOverlay();
     },
@@ -1250,13 +1304,17 @@
         }
       }
       updateLoudnessNormalization();
-      const miniSeek = document.getElementById("pear-mini-seek");
-      const miniCur = document.getElementById("pear-mini-cur");
-      const miniDur = document.getElementById("pear-mini-dur");
-      if (miniSeek && video && Number.isFinite(video.duration) && video.duration > 0) {
-        miniSeek.value = String(Math.round((elapsed / video.duration) * 100));
-        if (miniCur) miniCur.textContent = formatTime(elapsed);
-        if (miniDur) miniDur.textContent = formatTime(video.duration);
+      const ctrl = getCtrl();
+      const st = ctrl && ctrl.getState ? ctrl.getState() : null;
+      if (st && st.runtimeStatus && st.runtimeStatus.miniPlayerActive) {
+        const miniSeek = document.getElementById("pear-mini-seek");
+        const miniCur = document.getElementById("pear-mini-cur");
+        const miniDur = document.getElementById("pear-mini-dur");
+        if (miniSeek && video && Number.isFinite(video.duration) && video.duration > 0) {
+          miniSeek.value = String(Math.round((elapsed / video.duration) * 100));
+          if (miniCur) miniCur.textContent = formatTime(elapsed);
+          if (miniDur) miniDur.textContent = formatTime(video.duration);
+        }
       }
     },
     onPlaybackChanged() {
