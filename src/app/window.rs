@@ -169,7 +169,7 @@ fn is_allowed_ipc_origin_fast(uri: &wry::http::Uri, allow_local_and_about: bool)
         return true;
     }
     if allow_local_and_about {
-        if uri.scheme_str() == Some("about") {
+        if uri.scheme_str() == Some("about") || uri.to_string().starts_with("about:") {
             return true;
         }
         if matches!(uri.scheme_str(), Some("http" | "https"))
@@ -3177,6 +3177,16 @@ mod tests {
         assert!(is_allowed_ipc_origin("https://music.youtube.com/watch?v=123", false));
         assert!(!is_allowed_ipc_origin("https://music.youtube.com.evil.example/frame", false));
         assert!(!is_allowed_ipc_origin("http://127.0.0.1.evil.example/", true));
+
+        let ytm_uri = wry::http::Uri::from_static("https://music.youtube.com/watch?v=1");
+        let about_uri: wry::http::Uri = "about:blank".parse().unwrap();
+        let evil_uri = wry::http::Uri::from_static("https://music.youtube.com.evil.example/");
+        assert!(is_allowed_ipc_origin_fast(&ytm_uri, false));
+        assert!(is_allowed_ipc_origin_fast(&ytm_uri, true));
+        assert!(!is_allowed_ipc_origin_fast(&about_uri, false));
+        assert!(is_allowed_ipc_origin_fast(&about_uri, true));
+        assert!(!is_allowed_ipc_origin_fast(&evil_uri, false));
+        assert!(!is_allowed_ipc_origin_fast(&evil_uri, true));
     }
 
     #[test]
