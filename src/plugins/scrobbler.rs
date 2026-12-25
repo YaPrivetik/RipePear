@@ -351,6 +351,11 @@ impl ScrobblerClient {
         api_root: &str,
         params: &BTreeMap<String, String>,
     ) -> Result<serde_json::Value, String> {
+        if !crate::security::is_allowed_external_api_url(api_root, ALLOWED_LASTFM_HOSTS)
+            && !crate::security::is_loopback_http_url(api_root)
+        {
+            return Err(format!("Blocked disallowed Last.fm API URL: {api_root}"));
+        }
         let mut resp = self
             .http
             .post(api_root)
@@ -396,6 +401,11 @@ impl ScrobblerClient {
         if lfm.api_key.trim().is_empty() || lfm.secret.trim().is_empty() || session_key.trim().is_empty() {
             debug!("Skipping Last.fm {}: missing api_key, secret, or session_key", method);
             return (false, "Last.fm: missing credentials".to_string());
+        }
+        if !crate::security::is_allowed_external_api_url(&lfm.api_root, ALLOWED_LASTFM_HOSTS)
+            && !crate::security::is_loopback_http_url(&lfm.api_root)
+        {
+            return (false, format!("Blocked disallowed Last.fm API URL: {}", lfm.api_root));
         }
         let mut params = BTreeMap::new();
         params.insert("api_key".into(), lfm.api_key.clone());
@@ -477,6 +487,11 @@ impl ScrobblerClient {
         token: &str,
         timestamp: Option<u64>,
     ) -> (bool, String) {
+        if !crate::security::is_allowed_external_api_url(api_root, ALLOWED_LISTENBRAINZ_HOSTS)
+            && !crate::security::is_loopback_http_url(api_root)
+        {
+            return (false, format!("Blocked disallowed ListenBrainz API URL: {api_root}"));
+        }
         let body = build_listenbrainz_payload(listen_type, song, timestamp);
         match self
             .http

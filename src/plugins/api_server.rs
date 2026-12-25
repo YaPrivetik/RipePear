@@ -83,19 +83,24 @@ pub fn register_client_and_issue_token(
         return Err(StatusCode::BAD_REQUEST);
     }
     let secret = ensure_secret(store);
-    store.update(|cfg| {
+    store.update_if(|cfg| {
         let mut api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
+        let mut dirty = false;
         if api_cfg.secret.trim().is_empty() || api_cfg.secret == LEGACY_DEFAULT_SECRET {
             api_cfg.secret = secret.clone();
+            dirty = true;
         }
         if !api_cfg.authorized_clients.iter().any(|c| c == trimmed) {
             if api_cfg.authorized_clients.len() >= MAX_AUTHORIZED_CLIENTS {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
+                return (false, Err(StatusCode::TOO_MANY_REQUESTS));
             }
             api_cfg.authorized_clients.push(trimmed.to_string());
+            dirty = true;
+        }
+        if dirty {
             cfg.set_plugin_config("api-server", &api_cfg);
         }
-        Ok(issue_token(&api_cfg.secret, trimmed))
+        (dirty, Ok(issue_token(&api_cfg.secret, trimmed)))
     })
 }
 

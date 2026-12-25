@@ -429,13 +429,16 @@ async fn mcp_post_handler(
     };
 
     // Validate Mcp-Session-Id when client presents one on non-initialize requests.
+    // A batch bypasses validation only when EVERY item is `initialize`.
     let is_init = parsed
         .get("method")
         .and_then(|m| m.as_str())
         .is_some_and(|m| m == "initialize")
         || parsed.as_array().is_some_and(|arr| {
-            arr.iter()
-                .any(|m| m.get("method").and_then(|x| x.as_str()) == Some("initialize"))
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|m| m.get("method").and_then(|x| x.as_str()) == Some("initialize"))
         });
     if !is_init
         && let Some(sid_hdr) = headers.get("mcp-session-id")
@@ -2459,6 +2462,19 @@ fn read_bounded_line<R: std::io::BufRead>(reader: &mut R, max_bytes: usize) -> s
         let n = avail.len();
         if buf.len().saturating_add(n) > max_bytes {
             reader.consume(n);
+            // Drain the remainder of the oversized line until '\n' or EOF so the tail is not parsed as a new request.
+            loop {
+                let rest = reader.fill_buf()?;
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                    reader.consume(nl_pos + 1);
+                    break;
+                }
+                let rlen = rest.len();
+                reader.consume(rlen);
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "stdin line exceeded max size",
@@ -2588,7 +2604,7 @@ pub fn run_stdio_bridge(
                     }
                     let status = resp.status();
                     if status == StatusCode::UNAUTHORIZED {
-                        let fresh = ConfigStore::load_from_dir(config_store.config_dir());
+                        let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
                         let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
                         let endpoint_is_loopback = url::Url::parse(&endpoint)
                             .ok()
@@ -2605,11 +2621,24 @@ pub fn run_stdio_bridge(
                         return None;
                     }
                     let mut buf = Vec::new();
+                    let mut truncated = false;
                     while let Ok(Some(chunk)) = resp.chunk().await {
                         if buf.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
+                            truncated = true;
                             break;
                         }
                         buf.extend_from_slice(&chunk);
+                    }
+                    if truncated {
+                        if is_notification {
+                            return None;
+                        }
+                        let err = jsonrpc_error(
+                            req_id.unwrap_or(Value::Null),
+                            -32000,
+                            format!("RipePear MCP response exceeded {MAX_INNERTUBE_BYTES} bytes limit"),
+                        );
+                        return Some(err.to_string());
                     }
                     let text = String::from_utf8_lossy(&buf).into_owned();
                     if !status.is_success() {
@@ -2630,7 +2659,7 @@ pub fn run_stdio_bridge(
                     }
                 }
                 Err(e) => {
-                    let fresh = ConfigStore::load_from_dir(config_store.config_dir());
+                    let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
                     let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
                     if explicit_url.is_none() {
                         let host = format_connect_url_host(&fresh_cfg.hostname);

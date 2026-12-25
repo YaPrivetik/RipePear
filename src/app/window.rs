@@ -677,14 +677,23 @@ where
         window.set_always_on_top(false);
     }
     let p = proxy.clone();
-    std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("pear-file-dialog".to_string())
         .spawn(move || {
             let res = f();
             FILE_DIALOG_OPEN.store(false, Ordering::Release);
             let _ = p.send_event(map_event(res));
-        })
-        .is_ok()
+        }) {
+        Ok(_) => true,
+        Err(e) => {
+            warn!("Failed to spawn file dialog thread: {}", e);
+            FILE_DIALOG_OPEN.store(false, Ordering::Release);
+            if restore_aot {
+                window.set_always_on_top(true);
+            }
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1683,9 +1692,11 @@ pub fn run(args: CliArgs) -> i32 {
                             } else {
                                 diet.suspend_state = WebViewSuspendState::Active;
                             }
-                        } else if succeeded && (!diet.is_window_hidden || diet.is_playing) {
+                        } else if succeeded {
                             diet.suspend_state = WebViewSuspendState::Suspended;
-                            resume_webview_if_suspended(&webview, &mut diet);
+                            if !diet.is_window_hidden || diet.is_playing || generation != diet.suspend_generation {
+                                resume_webview_if_suspended(&webview, &mut diet);
+                            }
                         }
                     }
 
@@ -1986,6 +1997,15 @@ fn handle_frontend_message(
             }
         }
         FrontendMessage::SetAppOption { key, value } => {
+            if key == "proxy"
+                && let Some(incoming) = value.as_str()
+            {
+                let cur_proxy = config_store.read_with(|c| c.options.proxy.clone());
+                let (redacted_cur, had_auth) = crate::security::redact_proxy_url(&cur_proxy);
+                if had_auth && incoming.trim() == redacted_cur.trim() {
+                    return;
+                }
+            }
             if config_store.set_option_value(&key, &value) {
                 apply_runtime_options(
                     &key,
@@ -2322,10 +2342,31 @@ fn handle_frontend_message(
             if config_store.read_with(|c| c.options.always_on_top) {
                 window.set_always_on_top(false);
             }
+            struct FileDialogGuard {
+                released: bool,
+                proxy: EventLoopProxy<UserEvent>,
+            }
+            impl FileDialogGuard {
+                fn release(&mut self) {
+                    self.released = true;
+                }
+            }
+            impl Drop for FileDialogGuard {
+                fn drop(&mut self) {
+                    if !self.released {
+                        FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                        let _ = self.proxy.send_event(UserEvent::HistoryExportDone(Ok(None)));
+                    }
+                }
+            }
+            let mut guard = FileDialogGuard {
+                released: false,
+                proxy: p.clone(),
+            };
             tokio::spawn(async move {
                 let (ext, content) = mgr.export_history_content(&format).await;
                 let default_name = format!("ripepear-history.{ext}");
-                let _ = std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name("pear-export-dialog".to_string())
                     .spawn(move || {
                         let res = if let Some(path) = rfd::FileDialog::new()
@@ -2342,6 +2383,11 @@ fn handle_frontend_message(
                         FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
                         let _ = p.send_event(UserEvent::HistoryExportDone(res));
                     });
+                if spawn_res.is_ok() {
+                    guard.release();
+                } else if let Err(e) = spawn_res {
+                    warn!("Failed to spawn history export dialog thread: {}", e);
+                }
             });
         }
         FrontendMessage::ClearHistory => {
@@ -2400,6 +2446,16 @@ fn sanitize_plugin_config_patch(
                 let allowed = matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0" | "::");
                 if !allowed {
                     return None;
+                }
+            }
+        }
+        "auth-proxy-adapter" => {
+            if let Some(incoming) = obj.get("proxy").and_then(|v| v.as_str()) {
+                let cur_proxy: crate::plugins::proxy::AuthProxyConfig =
+                    config_store.plugin_config("auth-proxy-adapter");
+                let (redacted_cur, had_auth) = crate::security::redact_proxy_url(&cur_proxy.proxy);
+                if had_auth && incoming.trim() == redacted_cur.trim() {
+                    obj.remove("proxy");
                 }
             }
         }

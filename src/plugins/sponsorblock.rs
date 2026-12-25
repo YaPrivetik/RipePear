@@ -128,6 +128,9 @@ impl SponsorBlockClient {
         }
 
         let base = cfg.api_url.trim_end_matches('/');
+        if !is_allowed_api_url(base) && !crate::security::is_loopback_http_url(base) {
+            return Err(format!("Blocked disallowed SponsorBlock API URL: {base}"));
+        }
         let categories_json =
             serde_json::to_string(&cfg.categories).unwrap_or_else(|_| "[\"sponsor\"]".into());
         let url = format!("{base}/api/skipSegments");

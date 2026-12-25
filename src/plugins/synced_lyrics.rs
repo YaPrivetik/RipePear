@@ -402,6 +402,9 @@ impl LyricsClient {
             ));
         }
 
+        if !is_allowed_api_url(base) && !crate::security::is_loopback_http_url(base) {
+            return Err(format!("Blocked disallowed LRCLIB API URL: {base}"));
+        }
         let resp = self
             .http
             .get(format!("{base}/api/get"))

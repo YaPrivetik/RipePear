@@ -130,12 +130,14 @@ impl HistoryTracker {
 pub struct HistoryStore {
     path: PathBuf,
     entries: VecDeque<HistoryEntry>,
+    read_only_fallback: bool,
 }
 
 impl HistoryStore {
     pub fn load(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let mut raw_opt = None;
+        let mut read_only_fallback = false;
         for attempt in 0..3 {
             match fs::read_to_string(&path) {
                 Ok(raw) => {
@@ -145,7 +147,11 @@ impl HistoryStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                 Err(e) => {
                     if attempt == 2 {
-                        warn!("Failed to read history.json at {:?}: {}", path, e);
+                        warn!(
+                            "Failed to read history.json at {:?} (entering read-only fallback to avoid overwriting history): {}",
+                            path, e
+                        );
+                        read_only_fallback = true;
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
@@ -170,7 +176,11 @@ impl HistoryStore {
             }
             None => VecDeque::new(),
         };
-        Self { path, entries }
+        Self {
+            path,
+            entries,
+            read_only_fallback,
+        }
     }
 
     pub fn record(&mut self, entry: HistoryEntry, max_entries: usize) {
@@ -218,8 +228,11 @@ impl HistoryStore {
         self.entries.clear();
     }
 
-    pub fn persistence_snapshot(&self) -> (PathBuf, Vec<HistoryEntry>) {
-        (self.path.clone(), self.entries.iter().cloned().collect())
+    pub fn persistence_snapshot(&self) -> Option<(PathBuf, Vec<HistoryEntry>)> {
+        if self.read_only_fallback {
+            return None;
+        }
+        Some((self.path.clone(), self.entries.iter().cloned().collect()))
     }
 
     pub fn save_entries_atomic(path: &Path, entries: &[HistoryEntry]) -> std::io::Result<()> {
@@ -281,6 +294,9 @@ impl HistoryStore {
     }
 
     fn save_atomic(&self) {
+        if self.read_only_fallback {
+            return;
+        }
         let Ok(json) = serde_json::to_vec(&self.entries) else {
             return;
         };
@@ -353,14 +369,14 @@ mod tests {
         store.record_in_memory(sample_entry("v2", "Two", "Artist"), 100);
         assert!(!path.exists(), "in-memory record must not perform disk I/O");
 
-        let (snap_path, snap_entries) = store.persistence_snapshot();
+        let (snap_path, snap_entries) = store.persistence_snapshot().unwrap();
         HistoryStore::save_entries_atomic(&snap_path, &snap_entries).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains('\n'), "persisted history.json must be compact JSON");
         assert_eq!(HistoryStore::load(&path).query(None, 10).1, 2);
 
         store.clear_in_memory();
-        let (snap_path, snap_entries) = store.persistence_snapshot();
+        let (snap_path, snap_entries) = store.persistence_snapshot().unwrap();
         HistoryStore::save_entries_atomic(&snap_path, &snap_entries).unwrap();
         assert_eq!(HistoryStore::load(&path).query(None, 10).1, 0);
     }

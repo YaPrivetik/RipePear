@@ -276,9 +276,13 @@ impl PluginRuntimeManager {
         if !self.history_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
-        let (path, entries) = {
+        let snapshot = {
             let store = self.history.lock().await;
             store.persistence_snapshot()
+        };
+        let Some((path, entries)) = snapshot else {
+            warn!("History store is in read-only fallback mode; skipping disk overwrite");
+            return;
         };
         match tokio::task::spawn_blocking(move || HistoryStore::save_entries_atomic(&path, &entries))
             .await
@@ -836,9 +840,26 @@ impl PluginRuntimeManager {
                 let p = reqwest::Proxy::all(raw.trim()).ok()?;
                 make_builder().proxy(p).build().ok()
             });
-            proxied
+            match proxied
+                .or_else(|| make_builder().build().ok())
                 .or_else(|| make_builder().no_proxy().build().ok())
-                .unwrap_or_else(|| self.http.clone())
+            {
+                Some(client) => client,
+                None => {
+                    let msg = "Failed to construct restricted HTTP client for update download".to_string();
+                    self.send_notification(BackendNotification::UpdateStatus {
+                        checking: false,
+                        available: None,
+                        error: Some(msg.clone()),
+                        manual: true,
+                    });
+                    self.send_notification(BackendNotification::Toast {
+                        message: format!("{}: {msg}", tr(lang, "toast.update_failed")),
+                        duration_ms: 4000,
+                    });
+                    return;
+                }
+            }
         };
         match crate::updater::download_and_stage_update_verified(&updater_http, &info).await {
             Ok(exe_path) => {
@@ -878,6 +899,8 @@ impl PluginRuntimeManager {
         let (lumia_tx, mut lumia_rx) =
             watch::channel::<Option<(SongInfo, bool, LumiaStreamConfig)>>(None);
 
+        let discord_connected = Arc::new(AtomicBool::new(false));
+        let discord_connected_worker = Arc::clone(&discord_connected);
         let mut disc_shutdown = self.shutdown_tx.subscribe();
         let discord_worker = tokio::spawn(async move {
             let mut client = DiscordClient::new();
@@ -890,6 +913,7 @@ impl PluginRuntimeManager {
                                 let _ = client.send_activity(None, false, 0.0, &cfg).await;
                                 client.disconnect();
                             }
+                            discord_connected_worker.store(false, Ordering::Release);
                             break;
                         }
                     }
@@ -907,6 +931,7 @@ impl PluginRuntimeManager {
                             } else {
                                 let _ = client.send_activity(song_opt.as_ref(), playing, elapsed, &cfg).await;
                             }
+                            discord_connected_worker.store(client.is_connected(), Ordering::Release);
                         }
                     }
                 }
@@ -999,6 +1024,7 @@ impl PluginRuntimeManager {
         };
 
         let mut paused_since: Option<tokio::time::Instant> = None;
+        let mut paused_timed_out = false;
         let mut discord_tick = tokio::time::interval(Duration::from_secs(5));
         discord_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut mic_tick = tokio::time::interval(Duration::from_secs(3));
@@ -1071,6 +1097,7 @@ impl PluginRuntimeManager {
                     match evt {
                         Ok(PlayerEvent::VideoChanged { song }) => {
                             cached_song = Some((*song).clone());
+                            paused_timed_out = false;
                             let (notif_cfg, video_scrob_cfg, tuna_cfg, lumia_cfg) =
                                 self.config_store.read_with(|c| {
                                     (
@@ -1115,8 +1142,9 @@ impl PluginRuntimeManager {
                             was_paused = !is_playing;
                             if is_playing {
                                 paused_since = None;
+                                paused_timed_out = false;
                                 ap_state.on_manual_play();
-                            } else if paused_since.is_none() {
+                            } else if paused_since.is_none() && !paused_timed_out {
                                 paused_since = Some(tokio::time::Instant::now());
                             }
                             if cached_song.is_none() {
@@ -1196,13 +1224,16 @@ impl PluginRuntimeManager {
                     {
                         let _ = discord_tx.send(Some((None, false, 0.0, cached_disc_cfg.clone())));
                         paused_since = None;
+                        paused_timed_out = true;
                         continue;
                     }
-                    if cached_disc_cfg.auto_reconnect {
+                    if cached_disc_cfg.auto_reconnect
+                        && !paused_timed_out
+                        && !discord_connected.load(Ordering::Acquire)
+                        && let Some(song) = cached_song.as_ref()
+                    {
                         let (playing, elapsed) = self.player.playback_status().await;
-                        if let Some(song) = cached_song.as_ref() {
-                            let _ = discord_tx.send(Some((Some(song.clone()), playing, elapsed, cached_disc_cfg.clone())));
-                        }
+                        let _ = discord_tx.send(Some((Some(song.clone()), playing, elapsed, cached_disc_cfg.clone())));
                     }
                 }
             }

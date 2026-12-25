@@ -232,6 +232,12 @@ impl AppConfig {
         let (clean_proxy, had_proxy_auth) = crate::security::redact_proxy_url(&copy.options.proxy);
         if had_proxy_auth {
             copy.options.proxy = clean_proxy;
+            copy.plugins
+                .entry("auth-proxy-adapter".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = copy.plugins.get_mut("auth-proxy-adapter").and_then(|v| v.as_object_mut()) {
+                obj.insert("hasGlobalProxyAuth".to_string(), serde_json::Value::Bool(true));
+            }
         }
         if let Some(proxy_obj) = copy
             .plugins
@@ -538,20 +544,48 @@ impl ConfigStore {
         self.read_with(Clone::clone)
     }
 
+    /// Loads config strictly read-only without creating directories or writing defaults on NotFound.
+    pub fn load_readonly_from_dir(dir: &Path) -> Self {
+        let config_dir = dir.to_path_buf();
+        let config_path = config_dir.join("config.json");
+        let parsed = fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{FEFF}')).ok())
+            .unwrap_or_default();
+        Self {
+            config_dir,
+            config_path,
+            inner: Arc::new(RwLock::new(parsed)),
+            save_lock: Arc::new(Mutex::new(())),
+            version: Arc::new(AtomicU64::new(0)),
+            read_only_fallback: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
     pub fn update<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut AppConfig) -> R,
     {
-        let result = {
+        self.update_if(|cfg| (true, f(cfg)))
+    }
+
+    /// Runs `f` under the write lock and only bumps version / saves `config.json` when the returned flag is `true`.
+    pub fn update_if<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut AppConfig) -> (bool, R),
+    {
+        let (dirty, result) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| {
                 warn!("config RwLock poisoned on write; recovering inner state");
                 e.into_inner()
             });
-            let out = f(&mut guard);
-            self.version.fetch_add(1, Ordering::Release);
-            out
+            let (dirty, out) = f(&mut guard);
+            if dirty {
+                self.version.fetch_add(1, Ordering::Release);
+            }
+            (dirty, out)
         };
-        if let Err(e) = self.save() {
+        if dirty && let Err(e) = self.save() {
             warn!("Failed to persist config.json: {}", e);
         }
         result
