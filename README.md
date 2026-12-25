@@ -11,7 +11,7 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 
 ## Quick Download
 
-1. Download `ripepear.exe` (`6.4 MB`) from [GitHub Releases](https://github.com/YaPrivetik/RipePear/releases/latest).
+1. Download `ripepear.exe` (`6.50 MB`) from [GitHub Releases](https://github.com/YaPrivetik/RipePear/releases/latest).
 2. Run the executable directly on Windows 10/11 (uses the built-in Microsoft Edge WebView2 Runtime).
 
 ## Pear Desktop (Electron) vs RipePear
@@ -20,28 +20,33 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 |---|---|---|
 | **Core Stack** | Electron (Node.js + bundled Chromium) | Rust (`tao` + `wry` + `tokio` + `axum`) |
 | **WebView Engine** | Bundled Chromium | OS native WebView (Edge WebView2 on Windows) |
-| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `6.4 MB` single binary |
+| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `6.50 MB` single binary |
 | **Plugins** | JS/TS in Node.js | Native async Rust (`tokio`) + 51 built-in plugins |
 | **Audio DSP Overhead** | Depends on loaded scripts | Lazy `AudioContext` (initialized only when EQ/Compressor/Normalization/Visualizer/Skip-Silences are enabled) |
 | **Remote API (`26538`)** | Fastify / Node.js | `axum` HTTP + WebSocket with `--api-only` headless mode |
 | **AI Agent Bridge (MCP)** | - | Built-in `mcp-server` plugin (Streamable HTTP `26539` + `--mcp-stdio` bridge) |
 | **License** | MIT | Apache-2.0 |
 
-## Benchmarks & Resource Usage (`v0.3.0` vs Official `v3.12.1`)
+## Benchmarks & Resource Usage (`v0.5.0` vs Official `v3.12.1`)
 
-> Measured on clean isolated profiles (`--user-data-dir` / `--config-dir`): Windows 11 Pro, Ryzen 5 5500 (12 threads), 15.9 GB RAM, `--release` (`5.56 MB` binary vs official `238.47 MB` EXE / `399.34 MB` unpacked).
+> Measured on clean isolated profiles (`--user-data-dir` / `--config-dir`): Windows 11 Pro, AMD Ryzen 5 5500 (12 threads), 15.9 GB RAM, `--release` (`6.50 MiB` binary vs official `238.47 MB` EXE / `399.34 MB` unpacked). Official `pear-desktop` `v3.12.1` numbers were recorded previously on the same machine.
 
-| Scenario | Official `pear-desktop` `v3.12.1` (Total WS / Private, CPU) | `RipePear` `v0.3.0` (Total WS / Private, CPU) | Rust Host Only (WS / Private) |
+| Scenario | Official `pear-desktop` `v3.12.1` (Total WS / Private, CPU) | `RipePear` `v0.5.0` (Total WS / Private, CPU) | Rust Host Only (WS / Private) |
 |---|---|---|---|
-| **Cold Startup (Window Ready)** | `2,277 ms` | `51 ms` | `51 ms` |
-| **Initial Page Load (`0-8s`)** | `994.83 MB` / `753.29 MB`, `5%` (`79.02 MB` VRAM) | `646.36 MB` / `472.93 MB`, `7%` (`97.11 MB` VRAM) | - |
-| **Active GUI (`music.youtube.com`)** | `1,186.21 MB` / `821.53 MB`, `3%` | `657.16 MB` / `479.36 MB`, `0%` | `37.48 MB` / `9.20 MB` |
-| **Minimized Window** | `883.55 MB` / `668.45 MB`, `1%` | `601.84 MB` / `405.78 MB`, `0%` | `37.44 MB` / `9.12 MB` |
-| **Tray (`TrySuspend`)** | - | `593.90 MB` / `394.95 MB`, `0%` | `37.45 MB` / `9.12 MB` |
-| **Headless `--api-only`** | - | `16.58 MB` / `5.12 MB`, `0%` | `16.58 MB` / `5.12 MB` |
+| **Cold Startup (Window Ready)** | `2,277 ms` | `252 ms` *(median of 3: 250.5–254.1 ms)* | `252 ms` |
+| **Initial Page Load (`0-8s`)** | `994.83 MB` / `753.29 MB`, `5%` (`79.02 MB` VRAM) | `636.75 MiB` / `468.16 MiB`, `1.6%` | `35.37 MiB` / `8.34 MiB` |
+| **Active GUI (`music.youtube.com`)** | `1,186.21 MB` / `821.53 MB`, `3%` | `636.66 MiB` / `467.95 MiB`, `0.1%` | `35.37 MiB` / `8.34 MiB` |
+| **Minimized Window** | `883.55 MB` / `668.45 MB`, `1%` | `606.05 MiB` / `429.33 MiB`, `0.5%` | `35.38 MiB` / `9.08 MiB` |
+| **Tray (`TrySuspend`)** | - | `451.39 MiB` / `362.27 MiB`, `0.0%` | `35.38 MiB` / `9.08 MiB` |
+| **Headless `--api-only`** | - | `15.57 MiB` / `4.52 MiB`, `0.0%` | `15.57 MiB` / `4.52 MiB` |
 
-- **Memory savings vs Electron**: `-44.6%` Working Set (`-41.7%` Private) in Active GUI, `-31.9%` Working Set (`-39.3%` Private) when Minimized.
-- **Headless API latency (`--api-only`, measured on `v0.4.0` post-hardening)**: `/api/v1/health` `p50=1.27 ms` / `p95=1.68 ms` / `p99=2.24 ms`, MCP `tools/list` (`7,167 B`) `p50=1.62 ms` / `p95=2.19 ms` / `p99=2.20 ms`, `4.37 MiB` Private / `13.24 MiB` WS.
+- **Memory savings vs Electron**: `-46.3%` Working Set (`-43.0%` Private) in Active GUI, `-31.4%` Working Set (`-35.8%` Private) when Minimized.
+- **Tray (`TrySuspend`) savings**: `-29.1%` Working Set vs Active GUI (`451.39 MiB` vs `593.90 MB` on `v0.3.0`), `0.0%` CPU.
+- **Headless API throughput & latency (`--api-only`, `v0.5.0`)**:
+  - `/api/v1/health` keep-alive (`1` thread, `n=1000`): **`1,701.2 req/s`**, avg `0.575 ms` (`p95=0.663 ms`, `p99=0.723 ms`).
+  - `/api/v1/health` keep-alive (`8` threads, `n=1600`): **`7,440.4 req/s`**, avg `1.059 ms` (`p95=1.407 ms`, `p99=1.652 ms`).
+  - MCP `tools/list` (`7,167 B`, `n=50`): `p50=0.82 ms` / `p95=1.08 ms` / `p99=2.39 ms`.
+- **Automated WebView2 smoke test (`--smoke-test --url about:blank`, `v0.5.0`)**: `850.9 ms` (`51/51` plugins).
 
 ## Architecture
 
