@@ -55,14 +55,15 @@ pub struct ScrobblersGroup {
     pub listenbrainz: ListenBrainzConfig,
 }
 
+pub const ALLOWED_LASTFM_HOSTS: &[&str] = &["ws.audioscrobbler.com", "libre.fm", "turtle.libre.fm"];
+pub const ALLOWED_LISTENBRAINZ_HOSTS: &[&str] = &["api.listenbrainz.org"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScrobblerConfig {
     pub enabled: bool,
     pub scrobble_other_media: bool,
     pub scrobble_percentage: u8,
-    pub alternative_titles: bool,
-    pub alternative_artist: bool,
     pub scrobblers: ScrobblersGroup,
 }
 
@@ -72,8 +73,6 @@ impl Default for ScrobblerConfig {
             enabled: false,
             scrobble_other_media: false,
             scrobble_percentage: 50,
-            alternative_titles: true,
-            alternative_artist: true,
             scrobblers: ScrobblersGroup::default(),
         }
     }
@@ -232,12 +231,14 @@ impl ScrobblerClient {
         }
         if cfg.scrobblers.lastfm.enabled
             && let Some(sk) = &cfg.scrobblers.lastfm.session_key
+            && !sk.trim().is_empty()
         {
             self.lastfm_call("track.updateNowPlaying", song, &cfg.scrobblers.lastfm, sk, None)
                 .await;
         }
         if cfg.scrobblers.listenbrainz.enabled
             && let Some(token) = &cfg.scrobblers.listenbrainz.token
+            && !token.trim().is_empty()
         {
             self.listenbrainz_submit("playing_now", song, &cfg.scrobblers.listenbrainz.api_root, token, None)
                 .await;

@@ -123,7 +123,7 @@ pub fn parse_yt_dlp_progress(line: &str) -> Option<f32> {
 }
 
 #[cfg(windows)]
-struct JobObjectGuard(windows::Win32::Foundation::HANDLE);
+struct JobObjectGuard(usize);
 
 #[cfg(windows)]
 impl JobObjectGuard {
@@ -151,7 +151,7 @@ impl JobObjectGuard {
                 let _ = CloseHandle(job);
                 return None;
             }
-            Some(Self(job))
+            Some(Self(job.0 as usize))
         }
     }
 }
@@ -160,7 +160,9 @@ impl JobObjectGuard {
 impl Drop for JobObjectGuard {
     fn drop(&mut self) {
         unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(
+                windows::Win32::Foundation::HANDLE(self.0 as *mut std::ffi::c_void),
+            );
         }
     }
 }

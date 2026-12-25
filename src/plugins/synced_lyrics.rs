@@ -9,6 +9,11 @@ use tracing::warn;
 pub const DEFAULT_LRCLIB_API: &str = "https://lrclib.net";
 pub const DEFAULT_NETEASE_API: &str = "https://music.163.com";
 pub const DEFAULT_LYRICS_OVH_API: &str = "https://api.lyrics.ovh";
+pub const ALLOWED_LYRICS_HOSTS: &[&str] = &["lrclib.net"];
+
+pub fn is_allowed_api_url(url: &str) -> bool {
+    crate::security::is_allowed_external_api_url(url, ALLOWED_LYRICS_HOSTS)
+}
 
 pub fn normalize_source(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -24,12 +29,8 @@ pub fn normalize_source(raw: &str) -> &'static str {
 #[serde(rename_all = "camelCase", default)]
 pub struct SyncedLyricsConfig {
     pub enabled: bool,
-    pub precise_timing: bool,
     pub show_lyrics_even_if_inexact: bool,
     pub show_time_codes: bool,
-    pub default_text_string: String,
-    pub line_effect: String,
-    pub romanization: bool,
     #[serde(rename = "apiURL")]
     pub api_url: String,
     pub source: String,
@@ -42,12 +43,8 @@ impl Default for SyncedLyricsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            precise_timing: true,
             show_lyrics_even_if_inexact: true,
             show_time_codes: false,
-            default_text_string: "♪".to_string(),
-            line_effect: "fancy".to_string(),
-            romanization: true,
             api_url: DEFAULT_LRCLIB_API.to_string(),
             source: "auto".to_string(),
             auto_open_panel: false,
@@ -294,6 +291,7 @@ impl LyricsClient {
             return Ok(copy);
         }
 
+        let mut had_network_error = false;
         let result = match source_norm {
             "lrclib" => self
                 .fetch_from_lrclib(video_id, title, artist, album, duration, cfg)
@@ -317,6 +315,7 @@ impl LyricsClient {
                                         Ok(empty) => empty,
                                         Err(e) => {
                                             warn!("Lyrics.ovh fallback failed: {}", e);
+                                            had_network_error = true;
                                             LyricsResult {
                                                 video_id: video_id.to_string(),
                                                 synced: false,
@@ -337,6 +336,7 @@ impl LyricsClient {
                                 }
                             }
                             Err(e) => {
+                                had_network_error = true;
                                 if cfg.show_lyrics_even_if_inexact {
                                     match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
                                         Ok(res) if has_lyrics(&res) => res,
@@ -353,11 +353,26 @@ impl LyricsClient {
             }
         };
 
-        let mut guard = self.cache.write().await;
-        if guard.len() >= 128 {
-            guard.clear();
+        let result = if !cfg.show_lyrics_even_if_inexact && result.lines.is_empty() {
+            LyricsResult {
+                video_id: result.video_id,
+                synced: false,
+                lines: Vec::new(),
+                plain_lyrics: None,
+                source: None,
+            }
+        } else {
+            result
+        };
+
+        // Never cache transient empty results caused by upstream network errors.
+        if has_lyrics(&result) || !had_network_error {
+            let mut guard = self.cache.write().await;
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(key, result.clone());
         }
-        guard.insert(key, result.clone());
         Ok(result)
     }
 

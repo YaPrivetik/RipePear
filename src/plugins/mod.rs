@@ -1,7 +1,6 @@
 pub mod api_server;
 pub mod auto_pause;
 pub mod discord;
-pub mod do_not_track;
 pub mod downloader;
 pub mod integrations;
 pub mod local_history;
@@ -25,6 +24,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::config::ConfigStore;
+use crate::i18n::{Language, tr};
 use crate::ipc::PlayerControlCommand;
 use crate::plugins::api_server::{ApiServerConfig, ApiState};
 use crate::plugins::auto_pause::{AutoPauseConfig, AutoPauseState, SessionEvent};
@@ -37,7 +37,7 @@ use crate::plugins::notifications::{NotificationDispatcher, NotificationsConfig}
 use crate::plugins::scrobbler::{LastFmConfig, ScrobbleTracker, ScrobblerClient, ScrobblerConfig};
 use crate::plugins::sponsorblock::{MergedSegment, SponsorBlockClient, SponsorBlockConfig};
 use crate::plugins::synced_lyrics::{LyricsClient, LyricsResult, SyncedLyricsConfig};
-use crate::song_info::{PlayerEvent, SharedPlayerState};
+use crate::song_info::{PlayerEvent, SharedPlayerState, SongInfo};
 
 #[derive(Debug, Clone)]
 pub enum BackendNotification {
@@ -98,6 +98,8 @@ pub struct PluginRuntimeManager {
     pub bridge_rpc: Arc<BridgeRpcHub>,
     api_task: Mutex<Option<JoinHandle<()>>>,
     mcp_task: Mutex<Option<JoinHandle<()>>>,
+    api_bind_key: Mutex<Option<(String, u16)>>,
+    mcp_bind_key: Mutex<Option<(String, u16)>>,
     loop_task: Mutex<Option<JoinHandle<()>>>,
     history_writer_task: Mutex<Option<JoinHandle<()>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -109,6 +111,7 @@ pub struct PluginRuntimeManager {
     window_focused: Arc<AtomicBool>,
     history: Arc<Mutex<HistoryStore>>,
     pending_lastfm_token: Mutex<Option<String>>,
+    cached_update: Mutex<Option<crate::updater::UpdateInfo>>,
     active_downloads: Mutex<HashMap<String, watch::Sender<bool>>>,
     smoke_mode: bool,
     force_api_server: bool,
@@ -158,6 +161,8 @@ impl PluginRuntimeManager {
             bridge_rpc,
             api_task: Mutex::new(None),
             mcp_task: Mutex::new(None),
+            api_bind_key: Mutex::new(None),
+            mcp_bind_key: Mutex::new(None),
             loop_task: Mutex::new(None),
             history_writer_task: Mutex::new(None),
             shutdown_tx,
@@ -169,10 +174,16 @@ impl PluginRuntimeManager {
             window_focused: Arc::new(AtomicBool::new(true)),
             history,
             pending_lastfm_token: Mutex::new(None),
+            cached_update: Mutex::new(None),
             active_downloads: Mutex::new(HashMap::new()),
             smoke_mode,
             force_api_server,
         })
+    }
+
+    fn current_lang(&self) -> Language {
+        self.config_store
+            .read_with(|c| Language::from_opt(c.options.language.as_deref()))
     }
 
     pub fn set_window_focused(&self, focused: bool) {
@@ -190,18 +201,31 @@ impl PluginRuntimeManager {
     }
 
     pub fn start(self: &Arc<Self>) {
+        // Subscribe synchronously before spawning so an immediate shutdown() cannot race past subscribe().
+        let loop_shutdown_rx = self.shutdown_tx.subscribe();
+        let writer_shutdown_rx = self.shutdown_tx.subscribe();
+
         let mgr = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            if *loop_shutdown_rx.borrow() {
+                return;
+            }
             mgr.reconcile_api_server().await;
+            if *loop_shutdown_rx.borrow() {
+                return;
+            }
             mgr.reconcile_mcp_server().await;
-            mgr.run_event_loop().await;
+            if *loop_shutdown_rx.borrow() {
+                return;
+            }
+            mgr.run_event_loop(loop_shutdown_rx).await;
         });
         if let Ok(mut guard) = self.loop_task.try_lock() {
             *guard = Some(handle);
         }
         let writer_mgr = Arc::clone(self);
         let writer_handle = tokio::spawn(async move {
-            writer_mgr.run_history_writer().await;
+            writer_mgr.run_history_writer(writer_shutdown_rx).await;
         });
         if let Ok(mut guard) = self.history_writer_task.try_lock() {
             *guard = Some(writer_handle);
@@ -210,28 +234,41 @@ impl PluginRuntimeManager {
 
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self.loop_task.lock().await.take()
-            && tokio::time::timeout(Duration::from_millis(1500), handle)
+        {
+            let active = self.active_downloads.lock().await;
+            for tx in active.values() {
+                let _ = tx.send(true);
+            }
+        }
+        if let Some(handle) = self.loop_task.lock().await.take() {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(1500), handle)
                 .await
                 .is_err()
-        {
-            warn!("Plugin event loop did not exit within shutdown timeout");
+            {
+                warn!("Plugin event loop did not exit within shutdown timeout; aborting");
+                abort_handle.abort();
+            }
         }
         if let Some(writer_handle) = self.history_writer_task.lock().await.take() {
+            let abort_handle = writer_handle.abort_handle();
             if tokio::time::timeout(Duration::from_millis(2500), writer_handle)
                 .await
                 .is_err()
             {
-                warn!("History writer task did not exit within shutdown timeout");
+                warn!("History writer task did not exit within shutdown timeout; aborting");
+                abort_handle.abort();
             }
         } else {
             self.flush_history_if_dirty().await;
         }
         if let Some(api_handle) = self.api_task.lock().await.take() {
             api_handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(300), api_handle).await;
         }
         if let Some(mcp_handle) = self.mcp_task.lock().await.take() {
             mcp_handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(300), mcp_handle).await;
         }
     }
 
@@ -243,17 +280,26 @@ impl PluginRuntimeManager {
             let store = self.history.lock().await;
             store.persistence_snapshot()
         };
-        if let Err(e) = tokio::task::spawn_blocking(move || {
-            HistoryStore::save_entries_atomic(&path, &entries);
-        })
-        .await
+        match tokio::task::spawn_blocking(move || HistoryStore::save_entries_atomic(&path, &entries))
+            .await
         {
-            warn!("History flush blocking task failed: {}", e);
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!("Failed to persist history.json (will retry): {}", e);
+                self.history_dirty.store(true, Ordering::Release);
+            }
+            Err(e) => {
+                warn!("History flush blocking task failed: {}", e);
+                self.history_dirty.store(true, Ordering::Release);
+            }
         }
     }
 
-    async fn run_history_writer(self: Arc<Self>) {
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
+    async fn run_history_writer(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        if *shutdown_rx.borrow() {
+            self.flush_history_if_dirty().await;
+            return;
+        }
         loop {
             tokio::select! {
                 _ = self.history_flush_notify.notified() => {
@@ -278,29 +324,46 @@ impl PluginRuntimeManager {
         }
     }
 
-    pub async fn api_addr(&self) -> Option<SocketAddr> {
-        *self.api_bound_addr.lock().await
-    }
-
-    pub async fn mcp_addr(&self) -> Option<SocketAddr> {
-        *self.mcp_bound_addr.lock().await
-    }
-
     pub async fn reconcile_mcp_server(&self) {
         let mut task_guard = self.mcp_task.lock().await;
-        if let Some(handle) = task_guard.take() {
-            handle.abort();
-        }
-        *self.mcp_bound_addr.lock().await = None;
-
         let mcp_cfg: McpServerConfig = self.config_store.plugin_config("mcp-server");
         if !mcp_cfg.enabled {
+            if let Some(handle) = task_guard.take() {
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            }
+            *self.mcp_bind_key.lock().await = None;
+            *self.mcp_bound_addr.lock().await = None;
             self.send_notification(BackendNotification::McpServerStatus {
                 bound_addr: None,
                 error: None,
             });
             return;
         }
+
+        let desired_key = (mcp_cfg.hostname.trim().to_ascii_lowercase(), mcp_cfg.port);
+        let cur_key = self.mcp_bind_key.lock().await.clone();
+        let still_running = task_guard.as_ref().is_some_and(|h| !h.is_finished());
+        if still_running && cur_key.as_ref() == Some(&desired_key) {
+            // Skip rebind when only auth/secret changed (auth reads config dynamically per request).
+            let store = self.config_store.clone();
+            let _ = tokio::task::spawn_blocking(move || mcp_server::ensure_mcp_secret(&store)).await;
+            if let Some(addr) = *self.mcp_bound_addr.lock().await {
+                self.send_notification(BackendNotification::McpServerStatus {
+                    bound_addr: Some(addr),
+                    error: None,
+                });
+            }
+            return;
+        }
+
+        if let Some(handle) = task_guard.take() {
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
+        *self.mcp_bind_key.lock().await = None;
+        *self.mcp_bound_addr.lock().await = None;
+
         let store = self.config_store.clone();
         let _ = tokio::task::spawn_blocking(move || mcp_server::ensure_mcp_secret(&store)).await;
         let mcp_cfg: McpServerConfig = self.config_store.plugin_config("mcp-server");
@@ -317,6 +380,7 @@ impl PluginRuntimeManager {
 
         match mcp_server::bind_listener(&mcp_cfg).await {
             Ok((listener, addr)) => {
+                *self.mcp_bind_key.lock().await = Some(desired_key);
                 *self.mcp_bound_addr.lock().await = Some(addr);
                 self.send_notification(BackendNotification::McpServerStatus {
                     bound_addr: Some(addr),
@@ -341,19 +405,43 @@ impl PluginRuntimeManager {
 
     pub async fn reconcile_api_server(&self) {
         let mut task_guard = self.api_task.lock().await;
-        if let Some(handle) = task_guard.take() {
-            handle.abort();
-        }
-        *self.api_bound_addr.lock().await = None;
-
         let api_cfg: ApiServerConfig = self.config_store.plugin_config("api-server");
         if !api_cfg.enabled && !self.force_api_server {
+            if let Some(handle) = task_guard.take() {
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            }
+            *self.api_bind_key.lock().await = None;
+            *self.api_bound_addr.lock().await = None;
             self.send_notification(BackendNotification::ApiServerStatus {
                 bound_addr: None,
                 error: None,
             });
             return;
         }
+
+        let desired_key = (api_cfg.hostname.trim().to_ascii_lowercase(), api_cfg.port);
+        let cur_key = self.api_bind_key.lock().await.clone();
+        let still_running = task_guard.as_ref().is_some_and(|h| !h.is_finished());
+        if still_running && cur_key.as_ref() == Some(&desired_key) {
+            let store = self.config_store.clone();
+            let _ = tokio::task::spawn_blocking(move || api_server::ensure_secret(&store)).await;
+            if let Some(addr) = *self.api_bound_addr.lock().await {
+                self.send_notification(BackendNotification::ApiServerStatus {
+                    bound_addr: Some(addr),
+                    error: None,
+                });
+            }
+            return;
+        }
+
+        if let Some(handle) = task_guard.take() {
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
+        *self.api_bind_key.lock().await = None;
+        *self.api_bound_addr.lock().await = None;
+
         let store = self.config_store.clone();
         let _ = tokio::task::spawn_blocking(move || api_server::ensure_secret(&store)).await;
         let api_cfg: ApiServerConfig = self.config_store.plugin_config("api-server");
@@ -363,16 +451,20 @@ impl PluginRuntimeManager {
             config_store: self.config_store.clone(),
             cmd_tx: self.cmd_tx.clone(),
         };
+        let headless = self.bridge_rpc.is_headless();
 
         match api_server::bind_listener(&api_cfg).await {
             Ok((listener, addr)) => {
+                *self.api_bind_key.lock().await = Some(desired_key);
                 *self.api_bound_addr.lock().await = Some(addr);
                 self.send_notification(BackendNotification::ApiServerStatus {
                     bound_addr: Some(addr),
                     error: None,
                 });
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = api_server::serve_with_listener(listener, state).await {
+                    if let Err(e) =
+                        api_server::serve_with_listener_options(listener, state, headless).await
+                    {
                         warn!("API server stopped: {}", e);
                     }
                 });
@@ -453,6 +545,12 @@ impl PluginRuntimeManager {
     pub async fn download_song(&self, video_id: String, title: String, artist: String) {
         let cfg: DownloaderConfig = self.config_store.plugin_config("downloader");
         if !cfg.enabled {
+            let lang = self.current_lang();
+            self.send_notification(BackendNotification::DownloadFinished {
+                video_id,
+                ok: false,
+                message: tr(lang, "toast.download_failed").to_string(),
+            });
             return;
         }
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -487,17 +585,24 @@ impl PluginRuntimeManager {
         self.active_downloads.lock().await.remove(&video_id);
         match res {
             Ok(path) => {
+                let lang = self.current_lang();
                 self.send_notification(BackendNotification::DownloadFinished {
                     video_id,
                     ok: true,
-                    message: format!("Downloaded: {}", path.display()),
+                    message: format!("{}: {}", tr(lang, "toast.download_complete"), path.display()),
                 });
             }
             Err(e) => {
+                let lang = self.current_lang();
+                let msg = if e == "Download cancelled" {
+                    tr(lang, "toast.download_cancelled").to_string()
+                } else {
+                    format!("{}: {e}", tr(lang, "toast.download_failed"))
+                };
                 self.send_notification(BackendNotification::DownloadFinished {
                     video_id,
                     ok: false,
-                    message: e,
+                    message: msg,
                 });
             }
         }
@@ -510,23 +615,34 @@ impl PluginRuntimeManager {
     }
 
     pub async fn start_lastfm_auth(&self) {
-        let scrob_cfg: ScrobblerConfig = self.config_store.get().plugin_config("scrobbler");
+        let lang = self.current_lang();
+        let scrob_cfg: ScrobblerConfig = self.config_store.plugin_config("scrobbler");
         let lfm: LastFmConfig = scrob_cfg.scrobblers.lastfm;
         let client = ScrobblerClient::new(self.http.clone());
         match client.fetch_lastfm_auth_token(&lfm).await {
             Ok(token) => {
                 let url = ScrobblerClient::lastfm_auth_url(&lfm.api_key, &token);
                 *self.pending_lastfm_token.lock().await = Some(token);
-                if let Err(e) = open::that(&url) {
-                    self.send_notification(BackendNotification::Toast {
-                        message: format!("Failed to open browser: {e}"),
-                        duration_ms: 3500,
-                    });
-                } else {
-                    self.send_notification(BackendNotification::Toast {
-                        message: "Approve RipePear in Last.fm, then click Complete Auth".to_string(),
-                        duration_ms: 4500,
-                    });
+                let open_res = tokio::task::spawn_blocking(move || open::that(&url)).await;
+                match open_res {
+                    Ok(Ok(())) => {
+                        self.send_notification(BackendNotification::Toast {
+                            message: tr(lang, "toast.lastfm_open_browser").to_string(),
+                            duration_ms: 4500,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        self.send_notification(BackendNotification::Toast {
+                            message: format!("{}: {e}", tr(lang, "toast.lastfm_failed")),
+                            duration_ms: 3500,
+                        });
+                    }
+                    Err(e) => {
+                        self.send_notification(BackendNotification::Toast {
+                            message: format!("{}: {e}", tr(lang, "toast.lastfm_failed")),
+                            duration_ms: 3500,
+                        });
+                    }
                 }
             }
             Err(e) => {
@@ -543,38 +659,44 @@ impl PluginRuntimeManager {
     }
 
     pub async fn finish_lastfm_auth(&self) -> bool {
+        let lang = self.current_lang();
         let Some(token) = self.pending_lastfm_token.lock().await.clone() else {
             self.send_notification(BackendNotification::Toast {
-                message: "Click Connect Last.fm first".to_string(),
+                message: tr(lang, "toast.lastfm_open_browser").to_string(),
                 duration_ms: 3000,
             });
             return false;
         };
-        let scrob_cfg: ScrobblerConfig = self.config_store.get().plugin_config("scrobbler");
+        let scrob_cfg: ScrobblerConfig = self.config_store.plugin_config("scrobbler");
         let lfm = scrob_cfg.scrobblers.lastfm;
         let client = ScrobblerClient::new(self.http.clone());
         match client.exchange_lastfm_session(&lfm, &token).await {
             Ok(session_key) => {
                 *self.pending_lastfm_token.lock().await = None;
-                self.config_store.update(|c| {
-                    c.merge_plugin_patch(
-                        "scrobbler",
-                        &serde_json::json!({
-                            "scrobblers": {
-                                "lastfm": {
-                                    "enabled": true,
-                                    "sessionKey": session_key
+                let store = self.config_store.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.update(|c| {
+                        c.merge_plugin_patch(
+                            "scrobbler",
+                            &serde_json::json!({
+                                "scrobblers": {
+                                    "lastfm": {
+                                        "enabled": true,
+                                        "sessionKey": session_key
+                                    }
                                 }
-                            }
-                        }),
-                    );
-                });
+                            }),
+                        );
+                    });
+                })
+                .await;
+                let msg = tr(lang, "toast.lastfm_connected").to_string();
                 self.send_notification(BackendNotification::ScrobbleStatus {
                     ok: true,
-                    message: "Last.fm connected".to_string(),
+                    message: msg.clone(),
                 });
                 self.send_notification(BackendNotification::Toast {
-                    message: "Last.fm connected".to_string(),
+                    message: msg,
                     duration_ms: 3000,
                 });
                 true
@@ -622,6 +744,7 @@ impl PluginRuntimeManager {
     }
 
     pub async fn check_for_updates(&self, manual: bool) {
+        let lang = self.current_lang();
         if manual {
             self.send_notification(BackendNotification::UpdateStatus {
                 checking: true,
@@ -632,6 +755,7 @@ impl PluginRuntimeManager {
         }
         match crate::updater::check_latest_release(&self.http, env!("CARGO_PKG_VERSION")).await {
             Ok(Some(info)) => {
+                *self.cached_update.lock().await = Some(info.clone());
                 self.send_notification(BackendNotification::UpdateStatus {
                     checking: false,
                     available: Some(info),
@@ -640,6 +764,7 @@ impl PluginRuntimeManager {
                 });
             }
             Ok(None) => {
+                *self.cached_update.lock().await = None;
                 self.send_notification(BackendNotification::UpdateStatus {
                     checking: false,
                     available: None,
@@ -648,7 +773,11 @@ impl PluginRuntimeManager {
                 });
                 if manual {
                     self.send_notification(BackendNotification::Toast {
-                        message: format!("You are on the latest version (v{})", env!("CARGO_PKG_VERSION")),
+                        message: format!(
+                            "{} (v{})",
+                            tr(lang, "toast.update_none"),
+                            env!("CARGO_PKG_VERSION")
+                        ),
                         duration_ms: 2800,
                     });
                 }
@@ -670,12 +799,48 @@ impl PluginRuntimeManager {
         }
     }
 
-    pub async fn install_update(&self, download_url: String) {
+    pub async fn install_cached_update(&self) {
+        let lang = self.current_lang();
+        let Some(info) = self.cached_update.lock().await.clone() else {
+            self.send_notification(BackendNotification::Toast {
+                message: tr(lang, "toast.update_no_cached").to_string(),
+                duration_ms: 3500,
+            });
+            return;
+        };
         self.send_notification(BackendNotification::Toast {
-            message: "Downloading update...".to_string(),
+            message: tr(lang, "toast.update_downloading").to_string(),
             duration_ms: 10000,
         });
-        match crate::updater::download_and_stage_update(&self.http, &download_url).await {
+        let proxy_url = self.config_store.read_with(|cfg| {
+            if cfg.is_plugin_enabled("auth-proxy-adapter") {
+                let p: proxy::AuthProxyConfig = cfg.plugin_config("auth-proxy-adapter");
+                if !p.proxy.trim().is_empty() {
+                    return Some(p.proxy);
+                }
+            }
+            if !cfg.options.proxy.trim().is_empty() {
+                Some(cfg.options.proxy.clone())
+            } else {
+                None
+            }
+        });
+        let updater_http = {
+            let make_builder = || {
+                reqwest::Client::builder()
+                    .user_agent(concat!("ripepear/", env!("CARGO_PKG_VERSION")))
+                    .redirect(crate::updater::build_updater_redirect_policy())
+                    .timeout(Duration::from_secs(120))
+            };
+            let proxied = proxy_url.as_deref().and_then(|raw| {
+                let p = reqwest::Proxy::all(raw.trim()).ok()?;
+                make_builder().proxy(p).build().ok()
+            });
+            proxied
+                .or_else(|| make_builder().no_proxy().build().ok())
+                .unwrap_or_else(|| self.http.clone())
+        };
+        match crate::updater::download_and_stage_update_verified(&updater_http, &info).await {
             Ok(exe_path) => {
                 self.send_notification(BackendNotification::RestartForUpdate(exe_path));
             }
@@ -687,23 +852,144 @@ impl PluginRuntimeManager {
                     manual: true,
                 });
                 self.send_notification(BackendNotification::Toast {
-                    message: format!("Update failed: {e}"),
+                    message: format!("{}: {e}", tr(lang, "toast.update_failed")),
                     duration_ms: 4000,
                 });
             }
         }
     }
 
-    async fn run_event_loop(self: Arc<Self>) {
+    async fn run_event_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         let mut rx = self.player.subscribe();
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let mut discord_client = DiscordClient::new();
         let scrobbler_client = Arc::new(ScrobblerClient::new(self.http.clone()));
         let mut scrobble_tracker = ScrobbleTracker::default();
         let mut history_tracker = HistoryTracker::default();
-        let mut notifier = NotificationDispatcher::new();
         let mut ap_state = AutoPauseState::default();
         let mut was_paused = true;
+
+        // Offload slow external I/O (Notifications, Discord pipe, Tuna/Lumia HTTP) onto dedicated tasks
+        // so the central event loop never stalls auto-pause, scrobbling, history, or shutdown.
+        let (discord_tx, mut discord_rx) =
+            watch::channel::<Option<(Option<SongInfo>, bool, f64, DiscordPluginConfig)>>(None);
+        let (notif_tx, mut notif_rx) =
+            mpsc::channel::<(SongInfo, NotificationsConfig, bool, &'static str)>(4);
+        let (tuna_tx, mut tuna_rx) =
+            watch::channel::<Option<(SongInfo, bool, f64, TunaObsConfig)>>(None);
+        let (lumia_tx, mut lumia_rx) =
+            watch::channel::<Option<(SongInfo, bool, LumiaStreamConfig)>>(None);
+
+        let mut disc_shutdown = self.shutdown_tx.subscribe();
+        let discord_worker = tokio::spawn(async move {
+            let mut client = DiscordClient::new();
+            loop {
+                tokio::select! {
+                    _ = disc_shutdown.changed() => {
+                        if *disc_shutdown.borrow() {
+                            if client.is_connected() {
+                                let cfg = DiscordPluginConfig::default();
+                                let _ = client.send_activity(None, false, 0.0, &cfg).await;
+                                client.disconnect();
+                            }
+                            break;
+                        }
+                    }
+                    changed = discord_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let next = discord_rx.borrow_and_update().clone();
+                        if let Some((song_opt, playing, elapsed, cfg)) = next {
+                            if !cfg.enabled {
+                                if client.is_connected() {
+                                    let _ = client.send_activity(None, false, 0.0, &cfg).await;
+                                    client.disconnect();
+                                }
+                            } else {
+                                let _ = client.send_activity(song_opt.as_ref(), playing, elapsed, &cfg).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let notif_http = self.http.clone();
+        let notif_cmd_tx = self.cmd_tx.clone();
+        let notif_cache_dir = self.config_store.config_dir().to_path_buf();
+        let mut notif_shutdown = self.shutdown_tx.subscribe();
+        let notif_worker = tokio::spawn(async move {
+            let mut notifier = NotificationDispatcher::with_cache_dir(notif_cache_dir);
+            loop {
+                tokio::select! {
+                    _ = notif_shutdown.changed() => {
+                        if *notif_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    Some((song, cfg, force, next_label)) = notif_rx.recv() => {
+                        notifier.notify_track(&song, &cfg, &notif_http, &notif_cmd_tx, force, next_label).await;
+                    }
+                }
+            }
+        });
+
+        let tuna_http = self.http.clone();
+        let mut tuna_shutdown = self.shutdown_tx.subscribe();
+        let tuna_worker = tokio::spawn(async move {
+            let mut failures: u32 = 0;
+            let mut skip_until: Option<tokio::time::Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = tuna_shutdown.changed() => {
+                        if *tuna_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    changed = tuna_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let next = tuna_rx.borrow_and_update().clone();
+                        if let Some((song, playing, elapsed, cfg)) = next
+                            && cfg.enabled
+                            && skip_until.is_none_or(|t| tokio::time::Instant::now() >= t)
+                        {
+                            let ok = integrations::push_tuna_obs(&tuna_http, &cfg, &song, playing, elapsed).await;
+                            update_integration_backoff(ok, &mut failures, &mut skip_until);
+                        }
+                    }
+                }
+            }
+        });
+
+        let lumia_http = self.http.clone();
+        let mut lumia_shutdown = self.shutdown_tx.subscribe();
+        let lumia_worker = tokio::spawn(async move {
+            let mut failures: u32 = 0;
+            let mut skip_until: Option<tokio::time::Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = lumia_shutdown.changed() => {
+                        if *lumia_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    changed = lumia_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let next = lumia_rx.borrow_and_update().clone();
+                        if let Some((song, playing, cfg)) = next
+                            && cfg.enabled
+                            && skip_until.is_none_or(|t| tokio::time::Instant::now() >= t)
+                        {
+                            let ok = integrations::push_lumiastream(&lumia_http, &cfg, &song, playing).await;
+                            update_integration_backoff(ok, &mut failures, &mut skip_until);
+                        }
+                    }
+                }
+            }
+        });
 
         let (session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(16);
         let _session_guard = if !self.smoke_mode {
@@ -718,11 +1004,6 @@ impl PluginRuntimeManager {
         let mut mic_tick = tokio::time::interval(Duration::from_secs(3));
         mic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut tuna_failures: u32 = 0;
-        let mut tuna_skip_until: Option<tokio::time::Instant> = None;
-        let mut lumia_failures: u32 = 0;
-        let mut lumia_skip_until: Option<tokio::time::Instant> = None;
-
         let load_hot_cfg = |store: &ConfigStore, smoke_mode: bool| {
             store.read_with(|c| {
                 let ap_cfg: AutoPauseConfig = c.plugin_config("auto-pause");
@@ -731,18 +1012,20 @@ impl PluginRuntimeManager {
                     !smoke_mode && ap_cfg.enabled && ap_cfg.pause_on_mic_active,
                     c.plugin_config::<ScrobblerConfig>("scrobbler"),
                     c.plugin_config::<LocalHistoryConfig>("local-history"),
+                    c.plugin_config::<DiscordPluginConfig>("discord"),
+                    Language::from_opt(c.options.language.as_deref()),
                 )
             })
         };
         let mut cached_cfg_version = self.config_store.version();
-        let (mut disc_enabled, mut mic_poll_active, mut scrob_cfg, mut hist_cfg) =
+        let (mut disc_enabled, mut mic_poll_active, mut scrob_cfg, mut hist_cfg, mut cached_disc_cfg, mut lang) =
             load_hot_cfg(&self.config_store, self.smoke_mode);
         let mut cached_song = self.player.current_song().await;
 
         loop {
             let cur_cfg_version = self.config_store.version();
             if cur_cfg_version != cached_cfg_version {
-                (disc_enabled, mic_poll_active, scrob_cfg, hist_cfg) =
+                (disc_enabled, mic_poll_active, scrob_cfg, hist_cfg, cached_disc_cfg, lang) =
                     load_hot_cfg(&self.config_store, self.smoke_mode);
                 cached_cfg_version = cur_cfg_version;
             }
@@ -750,43 +1033,36 @@ impl PluginRuntimeManager {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
-                        if discord_client.is_connected() {
-                            let disc_cfg: DiscordPluginConfig = self.config_store.plugin_config("discord");
-                            let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
-                            discord_client.disconnect();
-                        }
                         break;
                     }
                 }
                 _ = self.config_notify.notified() => {
-                    (disc_enabled, mic_poll_active, scrob_cfg, hist_cfg) =
+                    (disc_enabled, mic_poll_active, scrob_cfg, hist_cfg, cached_disc_cfg, lang) =
                         load_hot_cfg(&self.config_store, self.smoke_mode);
                     cached_cfg_version = self.config_store.version();
-                    let disc_cfg: DiscordPluginConfig = self.config_store.plugin_config("discord");
-                    if !disc_cfg.enabled && discord_client.is_connected() {
-                        let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
-                        discord_client.disconnect();
+                    if !cached_disc_cfg.enabled {
+                        let _ = discord_tx.send(Some((None, false, 0.0, cached_disc_cfg.clone())));
                     }
                 }
                 Some(sev) = session_rx.recv() => {
                     let ap_cfg: AutoPauseConfig = self.config_store.plugin_config("auto-pause");
-                    let snap = self.player.snapshot().await;
+                    let playing = self.player.is_playing().await;
                     let cmd = match sev {
-                        SessionEvent::LockedOrSuspended => ap_state.on_session_lock(snap.is_playing, &ap_cfg),
-                        SessionEvent::Unlocked => ap_state.on_session_unlock(snap.is_playing, &ap_cfg),
+                        SessionEvent::LockedOrSuspended => ap_state.on_session_lock(playing, &ap_cfg),
+                        SessionEvent::Unlocked => ap_state.on_session_unlock(playing, &ap_cfg),
                     };
                     if let Some(c) = cmd {
                         let _ = self.cmd_tx.try_send(c);
                     }
                 }
                 _ = mic_tick.tick(), if mic_poll_active => {
-                    let snap = self.player.snapshot().await;
-                    if snap.is_playing || ap_state.paused_by_mic {
+                    let playing = self.player.is_playing().await;
+                    if playing || ap_state.paused_by_mic {
                         let ap_cfg: AutoPauseConfig = self.config_store.plugin_config("auto-pause");
                         let mic_active = tokio::task::spawn_blocking(auto_pause::is_any_microphone_active)
                             .await
                             .unwrap_or(false);
-                        if let Some(c) = ap_state.on_mic_state(mic_active, snap.is_playing, &ap_cfg) {
+                        if let Some(c) = ap_state.on_mic_state(mic_active, playing, &ap_cfg) {
                             let _ = self.cmd_tx.try_send(c);
                         }
                     }
@@ -795,49 +1071,43 @@ impl PluginRuntimeManager {
                     match evt {
                         Ok(PlayerEvent::VideoChanged { song }) => {
                             cached_song = Some((*song).clone());
-                            let (notif_cfg, video_scrob_cfg, disc_cfg, tuna_cfg, lumia_cfg) =
+                            let (notif_cfg, video_scrob_cfg, tuna_cfg, lumia_cfg) =
                                 self.config_store.read_with(|c| {
                                     (
                                         c.plugin_config::<NotificationsConfig>("notifications"),
                                         c.plugin_config::<ScrobblerConfig>("scrobbler"),
-                                        c.plugin_config::<DiscordPluginConfig>("discord"),
                                         c.plugin_config::<TunaObsConfig>("tuna-obs"),
                                         c.plugin_config::<LumiaStreamConfig>("lumiastream"),
                                     )
                                 });
-                            let snap = self.player.snapshot().await;
+                            let (playing, elapsed) = self.player.playback_status().await;
 
                             history_tracker.on_track_changed(&song);
+                            // Always reset scrobble tracker on track change so re-enabling mid-track never skips.
+                            scrobble_tracker.on_track_changed_with_meta(&song.video_id, &song.title, &song.artist);
 
                             let focused = self.window_focused.load(Ordering::Relaxed);
                             if notif_cfg.enabled && !self.smoke_mode && !(notif_cfg.hide_when_focused && focused) {
-                                notifier.notify_track(&song, &notif_cfg, &self.http, &self.cmd_tx, false).await;
+                                let _ = notif_tx.try_send((*song.clone(), notif_cfg, false, tr(lang, "toast.next")));
                             }
 
-                            if video_scrob_cfg.enabled {
-                                scrobble_tracker.on_track_changed_with_meta(&song.video_id, &song.title, &song.artist);
-                                if scrobble_tracker.mark_now_playing_needed() {
-                                    let sc = Arc::clone(&scrobbler_client);
-                                    let s = song.clone();
-                                    tokio::spawn(async move {
-                                        sc.send_now_playing(&s, &video_scrob_cfg).await;
-                                    });
-                                }
+                            if video_scrob_cfg.enabled && scrobble_tracker.mark_now_playing_needed() {
+                                let sc = Arc::clone(&scrobbler_client);
+                                let s = song.clone();
+                                tokio::spawn(async move {
+                                    sc.send_now_playing(&s, &video_scrob_cfg).await;
+                                });
                             }
 
-                            if disc_cfg.enabled && !self.smoke_mode {
-                                let _ = discord_client
-                                    .send_activity(Some(&song), snap.is_playing, snap.elapsed_seconds, &disc_cfg)
-                                    .await;
+                            if cached_disc_cfg.enabled && !self.smoke_mode {
+                                let _ = discord_tx.send(Some((Some(*song.clone()), playing, elapsed, cached_disc_cfg.clone())));
                             }
 
-                            if tuna_cfg.enabled && tuna_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
-                                let ok = integrations::push_tuna_obs(&self.http, &tuna_cfg, &song, snap.is_playing, snap.elapsed_seconds).await;
-                                update_integration_backoff(ok, &mut tuna_failures, &mut tuna_skip_until);
+                            if tuna_cfg.enabled {
+                                let _ = tuna_tx.send(Some((*song.clone(), playing, elapsed, tuna_cfg)));
                             }
-                            if lumia_cfg.enabled && lumia_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
-                                let ok = integrations::push_lumiastream(&self.http, &lumia_cfg, &song, snap.is_playing).await;
-                                update_integration_backoff(ok, &mut lumia_failures, &mut lumia_skip_until);
+                            if lumia_cfg.enabled {
+                                let _ = lumia_tx.send(Some((*song.clone(), playing, lumia_cfg)));
                             }
                         }
                         Ok(PlayerEvent::PlayerStateChanged { is_playing, position }) => {
@@ -853,11 +1123,10 @@ impl PluginRuntimeManager {
                                 cached_song = self.player.current_song().await;
                             }
                             if let Some(song) = cached_song.as_ref() {
-                                let (notif_cfg, disc_cfg, tuna_cfg, lumia_cfg) =
+                                let (notif_cfg, tuna_cfg, lumia_cfg) =
                                     self.config_store.read_with(|c| {
                                         (
                                             c.plugin_config::<NotificationsConfig>("notifications"),
-                                            c.plugin_config::<DiscordPluginConfig>("discord"),
                                             c.plugin_config::<TunaObsConfig>("tuna-obs"),
                                             c.plugin_config::<LumiaStreamConfig>("lumiastream"),
                                         )
@@ -869,21 +1138,17 @@ impl PluginRuntimeManager {
                                         && !self.smoke_mode
                                         && !(notif_cfg.hide_when_focused && focused)
                                     {
-                                        notifier.notify_track(song, &notif_cfg, &self.http, &self.cmd_tx, true).await;
+                                        let _ = notif_tx.try_send((song.clone(), notif_cfg, true, tr(lang, "toast.next")));
                                     }
                                 }
-                                if disc_cfg.enabled && !self.smoke_mode {
-                                    let _ = discord_client
-                                        .send_activity(Some(song), is_playing, position, &disc_cfg)
-                                        .await;
+                                if cached_disc_cfg.enabled && !self.smoke_mode {
+                                    let _ = discord_tx.send(Some((Some(song.clone()), is_playing, position, cached_disc_cfg.clone())));
                                 }
-                                if tuna_cfg.enabled && tuna_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
-                                    let ok = integrations::push_tuna_obs(&self.http, &tuna_cfg, song, is_playing, position).await;
-                                    update_integration_backoff(ok, &mut tuna_failures, &mut tuna_skip_until);
+                                if tuna_cfg.enabled {
+                                    let _ = tuna_tx.send(Some((song.clone(), is_playing, position, tuna_cfg)));
                                 }
-                                if lumia_cfg.enabled && lumia_skip_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
-                                    let ok = integrations::push_lumiastream(&self.http, &lumia_cfg, song, is_playing).await;
-                                    update_integration_backoff(ok, &mut lumia_failures, &mut lumia_skip_until);
+                                if lumia_cfg.enabled {
+                                    let _ = lumia_tx.send(Some((song.clone(), is_playing, lumia_cfg)));
                                 }
                             }
                         }
@@ -924,37 +1189,29 @@ impl PluginRuntimeManager {
                         Err(_) => break,
                     }
                 }
-                _ = discord_tick.tick(), if disc_enabled || discord_client.is_connected() => {
-                    let disc_cfg: DiscordPluginConfig = self.config_store.plugin_config("discord");
-                    if !disc_cfg.enabled {
-                        if discord_client.is_connected() {
-                            let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
-                            discord_client.disconnect();
-                        }
-                        continue;
-                    }
-                    if disc_cfg.activity_timeout_enabled
+                _ = discord_tick.tick(), if disc_enabled => {
+                    if cached_disc_cfg.activity_timeout_enabled
                         && let Some(paused_at) = paused_since
-                        && paused_at.elapsed().as_millis() as u64 >= disc_cfg.activity_timeout_time
+                        && paused_at.elapsed().as_millis() as u64 >= cached_disc_cfg.activity_timeout_time
                     {
-                        let _ = discord_client.send_activity(None, false, 0.0, &disc_cfg).await;
+                        let _ = discord_tx.send(Some((None, false, 0.0, cached_disc_cfg.clone())));
                         paused_since = None;
                         continue;
                     }
-                    if !discord_client.is_connected()
-                        && disc_cfg.auto_reconnect
-                        && discord_client.can_attempt_reconnect()
-                    {
-                        let snap = self.player.snapshot().await;
-                        if let Some(song) = &snap.current_song {
-                            let _ = discord_client
-                                .send_activity(Some(song), snap.is_playing, snap.elapsed_seconds, &disc_cfg)
-                                .await;
+                    if cached_disc_cfg.auto_reconnect {
+                        let (playing, elapsed) = self.player.playback_status().await;
+                        if let Some(song) = cached_song.as_ref() {
+                            let _ = discord_tx.send(Some((Some(song.clone()), playing, elapsed, cached_disc_cfg.clone())));
                         }
                     }
                 }
             }
         }
+
+        let _ = tokio::time::timeout(Duration::from_millis(500), discord_worker).await;
+        notif_worker.abort();
+        tuna_worker.abort();
+        lumia_worker.abort();
     }
 }
 

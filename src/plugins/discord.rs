@@ -150,7 +150,7 @@ pub fn build_set_activity_payload(
     let large_image = song
         .image_src
         .as_deref()
-        .filter(|s| s.starts_with("http"))
+        .filter(|s| s.starts_with("http") && s.len() <= 256)
         .unwrap_or("youtube_music");
     assets.insert("large_image".to_string(), serde_json::json!(large_image));
     if let Some(album) = &song.album
@@ -207,7 +207,12 @@ pub fn build_set_activity_payload(
 
 fn truncate_discord_field(input: &str, max_chars: usize) -> String {
     let trimmed = input.trim();
-    if trimmed.chars().count() <= max_chars {
+    let count = trimmed.chars().count();
+    if count < 2 {
+        // Discord rejects activity fields shorter than 2 characters.
+        return format!("{trimmed}{}", " ".repeat(2 - count));
+    }
+    if count <= max_chars {
         return trimmed.to_string();
     }
     let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
@@ -423,22 +428,17 @@ impl DiscordClient {
             let mut closed = false;
             if res.is_ok() {
                 let mut drain = [0u8; 4096];
-                if let Ok(read_res) = tokio::time::timeout(
-                    std::time::Duration::from_millis(60),
-                    pipe.read(&mut drain),
-                )
-                .await
-                {
-                    match read_res {
-                        Ok(0) | Err(_) => closed = true,
-                        Ok(n) => {
-                            if decode_ipc_frame(&drain[..n])
-                                .is_some_and(|(op, _)| op == IpcOpcode::Close as u32)
-                            {
-                                closed = true;
-                            }
+                match pipe.try_read(&mut drain) {
+                    Ok(0) => closed = true,
+                    Ok(n) => {
+                        if decode_ipc_frame(&drain[..n])
+                            .is_some_and(|(op, _)| op == IpcOpcode::Close as u32)
+                        {
+                            closed = true;
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => closed = true,
                 }
             }
             (res, closed)

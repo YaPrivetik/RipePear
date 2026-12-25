@@ -6,6 +6,11 @@ use tokio::sync::RwLock;
 use tracing::debug;
 
 pub const DEFAULT_SPONSORBLOCK_API: &str = "https://sponsor.ajay.app";
+pub const ALLOWED_SPONSORBLOCK_HOSTS: &[&str] = &["sponsor.ajay.app", "api.sponsor.ajay.app"];
+
+pub fn is_allowed_api_url(url: &str) -> bool {
+    crate::security::is_allowed_external_api_url(url, ALLOWED_SPONSORBLOCK_HOSTS)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -35,12 +40,6 @@ impl Default for SponsorBlockConfig {
             show_skip_toast: true,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct Segment {
-    pub start: f64,
-    pub end: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

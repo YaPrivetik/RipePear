@@ -124,12 +124,30 @@ pub fn escape_xml(raw: &str) -> String {
     out
 }
 
+const ALLOWED_COVER_HOSTS: &[&str] = &[
+    "lh3.googleusercontent.com",
+    "i.ytimg.com",
+    "yt3.ggpht.com",
+    "yt3.googleusercontent.com",
+];
+
 pub fn build_toast_xml(
     title: &str,
     artist: &str,
     cover_path: Option<&Path>,
     urgency: &str,
     hide_button_text: bool,
+) -> String {
+    build_toast_xml_localized(title, artist, cover_path, urgency, hide_button_text, "Next")
+}
+
+pub fn build_toast_xml_localized(
+    title: &str,
+    artist: &str,
+    cover_path: Option<&Path>,
+    urgency: &str,
+    hide_button_text: bool,
+    next_text: &str,
 ) -> String {
     let title_xml = escape_xml(title);
     let artist_xml = escape_xml(artist);
@@ -145,52 +163,59 @@ pub fn build_toast_xml(
     } else {
         ""
     };
-    let next_label = if hide_button_text { ">>" } else { "Next" };
+    let next_label = if hide_button_text {
+        ">>".to_string()
+    } else {
+        escape_xml(next_text)
+    };
 
     format!(
         r#"<toast><visual><binding template="ToastGeneric">{image_xml}<text>{title_xml}</text><text>{artist_xml}</text></binding></visual><actions><action content="{next_label}" arguments="action=next" activationType="foreground"/></actions>{audio_xml}</toast>"#
     )
 }
 
-async fn download_cover_to_temp(
+async fn download_cover_to_cache(
     http: &reqwest::Client,
     image_url: Option<&str>,
+    cache_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COVER_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let raw = image_url?.trim();
-    if !raw.starts_with("https://") {
+    if !crate::security::is_allowed_external_api_url(raw, ALLOWED_COVER_HOSTS) {
         return None;
     }
-    let resp = tokio::time::timeout(
-        Duration::from_secs(2),
-        http.get(raw).send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if let Some(len) = resp.content_length()
-        && len > 512 * 1024
-    {
-        return None;
-    }
-    let mut resp = resp;
-    let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if buf.len().saturating_add(chunk.len()) > 512 * 1024 {
+    let raw_owned = raw.to_string();
+    let buf = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut resp = http.get(&raw_owned).send().await.ok()?;
+        if !resp.status().is_success() {
             return None;
         }
-        buf.extend_from_slice(&chunk);
-    }
-    if buf.is_empty() {
-        return None;
-    }
-    let dir = std::env::temp_dir().join("ripepear");
-    let path = dir.join("toast-cover.jpg");
+        if let Some(len) = resp.content_length()
+            && len > 512 * 1024
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if out.len().saturating_add(chunk.len()) > 512 * 1024 {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        if out.is_empty() { None } else { Some(out) }
+    })
+    .await
+    .ok()??;
+
+    let slot = COVER_SEQ.fetch_add(1, Ordering::Relaxed) % 4;
+    let dir = cache_dir
+        .map(|p| p.join("cache"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ripepear"));
+    let path = dir.join(format!("toast-cover-{slot}.jpg"));
     let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(&path, &buf)?;
+        crate::security::write_bytes_atomic(&path, &buf, "toast-cover")?;
         Ok(path)
     })
     .await
@@ -245,6 +270,7 @@ pub struct NotificationDispatcher {
     last_video_id: Option<String>,
     last_sent_at: Option<Instant>,
     active_toast: Arc<Semaphore>,
+    cache_dir: Option<PathBuf>,
 }
 
 impl Default for NotificationDispatcher {
@@ -259,6 +285,16 @@ impl NotificationDispatcher {
             last_video_id: None,
             last_sent_at: None,
             active_toast: Arc::new(Semaphore::new(1)),
+            cache_dir: None,
+        }
+    }
+
+    pub fn with_cache_dir(cache_dir: PathBuf) -> Self {
+        Self {
+            last_video_id: None,
+            last_sent_at: None,
+            active_toast: Arc::new(Semaphore::new(1)),
+            cache_dir: Some(cache_dir),
         }
     }
 
@@ -290,6 +326,7 @@ impl NotificationDispatcher {
         http: &reqwest::Client,
         cmd_tx: &mpsc::Sender<PlayerControlCommand>,
         force: bool,
+        next_label: &str,
     ) {
         if !self.should_notify(song, force) {
             return;
@@ -303,13 +340,19 @@ impl NotificationDispatcher {
                 debug!("Skipping toast notification: previous toast dispatch in progress");
                 return;
             };
-            let cover_path = download_cover_to_temp(http, song.image_src.as_deref()).await;
-            let xml = build_toast_xml(
+            let cover_path = download_cover_to_cache(
+                http,
+                song.image_src.as_deref(),
+                self.cache_dir.as_deref(),
+            )
+            .await;
+            let xml = build_toast_xml_localized(
                 &title,
                 &artist,
                 cover_path.as_deref(),
                 &cfg.urgency,
                 cfg.hide_button_text,
+                next_label,
             );
             let tx = cmd_tx.clone();
             tokio::task::spawn_blocking(move || {
@@ -321,7 +364,7 @@ impl NotificationDispatcher {
         }
         #[cfg(not(windows))]
         {
-            let _ = (cfg, http, cmd_tx);
+            let _ = (cfg, http, cmd_tx, next_label);
         }
     }
 }
