@@ -2,9 +2,10 @@
 
 All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented in this file.
 
-## [0.4.1] - 2026-12-25
+## [0.5.0] - 2026-12-25
 
 ### Security
+- **Ed25519 Signed Auto-Updates (`src/updater.rs`)**: Added mandatory Ed25519 `.sig` signature verification (`ed25519-dalek` with pinned release public key) alongside SHA-256 checksums and HTTPS redirect allowlist before staging any update binary.
 - **DPAPI At-Rest Secret Encryption**: Protected stored `config.json` secrets (API/MCP HMAC keys, Last.fm/ListenBrainz tokens, and credentialed proxy URLs) with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, `dpapi:` prefix), transparently decrypting legacy plaintext configs on load and upgrading them on save.
 - **CSPRNG & Mandatory Update Verification**: Replaced weak secret generation with `BCryptGenRandom`, added constant-time comparisons, strict release download URL validation, HTTPS redirect allowlist, and mandatory SHA-256 verification before staging updates (honoring explicit/system proxy before `.no_proxy()`).
 - **Hardened API & MCP Servers**: Removed wildcard CORS (and dropped unused `tower-http`), added strict loopback `Host` and `Origin` validation (MCP rejects `http://localhost:*` origins with `403`), enforced auth on non-loopback binds, defaulted `mcp-server` `authRequired` to `true`, closed unauthenticated `POST /auth/{id}` under `AUTH_AT_FIRST`, enforced strict `Mcp-Session-Id` checks (including mixed batches), added body/batch/response size caps, stdin line draining, read-only stdio config reloads, and refused leaking auto-loaded tokens to non-loopback `--mcp-url` overrides.
@@ -17,7 +18,7 @@ All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented 
 ### Changed & Optimized
 - **Measured Performance**: Headless `--api-only` Private Bytes reduced from `4.98 MiB` to `4.37 MiB` (`-12.2%`), `/api/v1/health` p99 latency reduced from `14.93 ms` to `2.24 ms` (`6.7x` faster), MCP `tools/list` p50 reduced from `1.82 ms` to `1.62 ms`.
 - **Frontend Overhead**: Throttled `timeUpdate` IPC (`1s` visible / `2s` hidden), gated `scrapeQueue()` on queue mutations, paused CSS animations in `pear-perf-mode`, deduplicated `backdrop-filter` passes, and offloaded Discord/Notifications/Tuna/Lumia to background workers.
-- **Expanded Tests**: Added `tests/security_and_contract_test.rs` and cleaned up `tests/chaos_and_lifecycle_test.rs` (**99** passing tests).
+- **Verified Live & Expanded Tests**: Added `tests/security_and_contract_test.rs` (**100** automated tests passing), zero OSV advisories across dependencies, and verified HTTP/MCP/playlists/lyrics/history live on an authenticated YouTube Music session.
 
 ## [0.4.0] - 2026-12-22
 

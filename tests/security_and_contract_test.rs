@@ -72,6 +72,7 @@ async fn updater_rejects_missing_sha256_before_download() {
             "https://github.com/YaPrivetik/RipePear/releases/download/v0.9.9/ripepear.exe".into(),
         html_url: "https://github.com/YaPrivetik/RipePear/releases/tag/v0.9.9".into(),
         expected_sha256: None,
+        expected_sig_url: None,
     };
     let err = download_and_stage_update_verified(&http, &info)
         .await

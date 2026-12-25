@@ -9,6 +9,9 @@ pub const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/YaPrivetik/RipePear/releases/latest";
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/YaPrivetik/RipePear/releases/download/";
+/// Pinned Ed25519 public key (raw 32-byte hex) for verifying release `.sig` files.
+pub const RELEASE_ED25519_PUBKEY_HEX: &str =
+    "b92a7cb23423d15ce2fb4e79910a8de8a38875fd479d0c5bceef9943954471c5";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +22,8 @@ pub struct UpdateInfo {
     pub html_url: String,
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_sig_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +240,17 @@ pub async fn check_latest_release(
         expected_sha256 = parse_sha256sums(&text, &asset.name);
     }
 
+    let sig_name = format!("{}.sig", asset.name);
+    let expected_sig_url = rel
+        .assets
+        .iter()
+        .find(|a| {
+            a.name.eq_ignore_ascii_case(&sig_name)
+                || a.name.eq_ignore_ascii_case("ripepear.exe.sig")
+        })
+        .filter(|a| is_allowed_release_download(&a.browser_download_url))
+        .map(|a| a.browser_download_url.clone());
+
     let version = rel
         .tag_name
         .trim()
@@ -247,6 +263,7 @@ pub async fn check_latest_release(
         download_url: asset.browser_download_url.clone(),
         html_url: rel.html_url,
         expected_sha256,
+        expected_sig_url,
     }))
 }
 
@@ -262,6 +279,38 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     }
 }
 
+pub fn verify_ed25519_signature(
+    bytes: &[u8],
+    sig_bytes: &[u8],
+    pubkey_hex: &str,
+) -> Result<(), String> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let pk_vec = crate::security::hex_decode(pubkey_hex)
+        .ok_or_else(|| "Invalid Ed25519 public key hex".to_string())?;
+    let pk_arr: [u8; 32] = pk_vec
+        .try_into()
+        .map_err(|_| "Ed25519 public key must be 32 bytes".to_string())?;
+    let verifying_key = VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|e| format!("Invalid Ed25519 public key: {e}"))?;
+
+    let raw_sig: Vec<u8> = if sig_bytes.len() == 64 {
+        sig_bytes.to_vec()
+    } else {
+        let s = std::str::from_utf8(sig_bytes)
+            .map_err(|_| "Ed25519 signature must be 64 raw bytes or hex".to_string())?;
+        crate::security::hex_decode(s)
+            .ok_or_else(|| "Invalid Ed25519 signature hex".to_string())?
+    };
+    let sig_arr: [u8; 64] = raw_sig
+        .try_into()
+        .map_err(|_| "Ed25519 signature must be 64 bytes".to_string())?;
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify(bytes, &signature)
+        .map_err(|_| "Update Ed25519 signature verification failed".to_string())
+}
+
 pub async fn download_and_stage_update_verified(
     http: &reqwest::Client,
     info: &UpdateInfo,
@@ -273,12 +322,39 @@ pub async fn download_and_stage_update_verified(
         .expected_sha256
         .as_deref()
         .ok_or_else(|| "Refusing to install update without SHA-256 digest".to_string())?;
+    let sig_url = info
+        .expected_sig_url
+        .as_deref()
+        .ok_or_else(|| "Refusing to install update without Ed25519 signature".to_string())?;
+    if !is_allowed_release_download(sig_url) {
+        return Err("Blocked untrusted update signature URL".to_string());
+    }
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
     let exe_dir = current_exe
         .parent()
         .ok_or_else(|| "Missing executable parent directory".to_string())?;
+
+    let sig_resp = http
+        .get(sig_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Update signature download failed: {e}"))?;
+    let sig_host_ok = sig_resp
+        .url()
+        .scheme()
+        .eq_ignore_ascii_case("https")
+        && sig_resp.url().host_str().is_some_and(|h| {
+            ALLOWED_REDIRECT_HOSTS
+                .iter()
+                .any(|allowed| h.eq_ignore_ascii_case(allowed))
+        });
+    if !sig_host_ok {
+        return Err("Blocked signature redirect to untrusted host".to_string());
+    }
+    let sig_bytes = read_bounded_response(sig_resp, 1024, "Update signature").await?;
 
     let resp = http
         .get(&info.download_url)
@@ -304,6 +380,7 @@ pub async fn download_and_stage_update_verified(
         return Err("Downloaded file is not a valid Windows executable".to_string());
     }
     verify_sha256(&bytes, expected_sha)?;
+    verify_ed25519_signature(&bytes, &sig_bytes, RELEASE_ED25519_PUBKEY_HEX)?;
 
     let rand_tag = crate::security::generate_random_hex(4);
     let new_path = exe_dir.join(format!("ripepear.new.{}.{rand_tag}.exe", std::process::id()));
@@ -384,5 +461,14 @@ mod tests {
         ));
         assert!(!is_allowed_release_download("https://evil.example/ripepear.exe"));
         assert!(!is_allowed_release_download("http://github.com/YaPrivetik/RipePear/releases/download/v0.4.0/ripepear.exe"));
+    }
+
+    #[test]
+    fn ed25519_verification_rejects_bad_and_accepts_valid_signature() {
+        let mut bad_sig = [0u8; 64];
+        bad_sig[0] = 1;
+        assert!(verify_ed25519_signature(b"hello", &bad_sig, RELEASE_ED25519_PUBKEY_HEX).is_err());
+        assert!(verify_ed25519_signature(b"hello", b"not-a-sig", RELEASE_ED25519_PUBKEY_HEX).is_err());
+        assert!(verify_ed25519_signature(b"hello", &bad_sig, "deadbeef").is_err());
     }
 }

@@ -7,7 +7,7 @@
 
 Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): built on native OS WebViews (`tao` + `wry`) with 51 built-in plugins, 4 built-in CSS themes (`OLED Obsidian`, `Warm Vinyl`, `Nordic Slate`, `Daylight Paper`), full Russian/English UI localization, a frameless resizable Mini-Player, native always-on-top Picture-in-Picture, an async HTTP/WebSocket remote control API, a Model Context Protocol (MCP) server for AI agents, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
 
-> **Early Release Notice:** `RipePear` is under active development (`v0.4.1`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
+> **Early Release Notice:** `RipePear` is under active development (`v0.5.0`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
 
 ## Quick Download
 
@@ -48,7 +48,7 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 - **Window & WebView**: `tao` + `wry` using native Edge WebView2 with tray memory trimming (`MemoryUsageLevel::Low`, `TrySuspend`).
 - **Event-Driven Backend**: Multi-threaded `tokio` runtime with `broadcast::Sender<PlayerEvent>` and `Arc<RwLock<PlayerState>>`.
 - **Trusted-Types-Safe Frontend**: Embedded vanilla JS/CSS (`innerHTML`-free, private IPC closure), lazy `AudioContext` with pre-gain loudness tap, and a two-pane Settings modal (`Ctrl+,`).
-- **Hardened IPC, Updates & API**: Origin/Host-validated WebView IPC and API/MCP endpoints (no wildcard CORS), DPAPI-encrypted secrets at rest in `config.json`, per-install `BCryptGenRandom` HMAC-SHA256 tokens, mandatory SHA-256 update verification, and native WinRT toast notifications.
+- **Hardened IPC, Updates & API**: Origin/Host-validated WebView IPC and API/MCP endpoints (no wildcard CORS), DPAPI-encrypted secrets at rest in `config.json`, per-install `BCryptGenRandom` HMAC-SHA256 tokens, mandatory SHA-256 + Ed25519 `.sig` update verification, and native WinRT toast notifications.
 
 ## Requirements & Build
 
