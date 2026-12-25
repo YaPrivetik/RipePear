@@ -904,13 +904,13 @@ impl PluginRuntimeManager {
         let mut disc_shutdown = self.shutdown_tx.subscribe();
         let discord_worker = tokio::spawn(async move {
             let mut client = DiscordClient::new();
+            let mut last_cfg = DiscordPluginConfig::default();
             loop {
                 tokio::select! {
                     _ = disc_shutdown.changed() => {
                         if *disc_shutdown.borrow() {
                             if client.is_connected() {
-                                let cfg = DiscordPluginConfig::default();
-                                let _ = client.send_activity(None, false, 0.0, &cfg).await;
+                                let _ = client.send_activity(None, false, 0.0, &last_cfg).await;
                                 client.disconnect();
                             }
                             discord_connected_worker.store(false, Ordering::Release);
@@ -923,6 +923,7 @@ impl PluginRuntimeManager {
                         }
                         let next = discord_rx.borrow_and_update().clone();
                         if let Some((song_opt, playing, elapsed, cfg)) = next {
+                            last_cfg = cfg.clone();
                             if !cfg.enabled {
                                 if client.is_connected() {
                                     let _ = client.send_activity(None, false, 0.0, &cfg).await;

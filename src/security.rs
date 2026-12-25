@@ -17,6 +17,130 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     hex
 }
 
+pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = clean.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[b_hi, b_lo] in bytes.as_chunks::<2>().0 {
+        let hi = (b_hi as char).to_digit(16)?;
+        let lo = (b_lo as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+const DPAPI_PREFIX: &str = "dpapi:";
+
+/// Encrypts a secret string at rest using Windows DPAPI (`CryptProtectData`, current user scope).
+/// Already-protected or empty strings are returned unchanged.
+pub fn protect_secret_at_rest(plain: &str) -> String {
+    if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
+        return plain.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+        };
+        let input_bytes = plain.as_bytes();
+        let Ok(cb_data) = u32::try_from(input_bytes.len()) else {
+            return plain.to_string();
+        };
+        let data_in = CRYPT_INTEGER_BLOB {
+            cbData: cb_data,
+            pbData: input_bytes.as_ptr() as *mut u8,
+        };
+        let mut data_out = CRYPT_INTEGER_BLOB::default();
+        let ok = unsafe {
+            CryptProtectData(
+                &data_in,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+            .is_ok()
+        };
+        if !ok || data_out.pbData.is_null() {
+            return plain.to_string();
+        }
+        let protected = unsafe {
+            std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
+        };
+        unsafe {
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                data_out.pbData as *mut std::ffi::c_void,
+            )));
+        }
+        format!("{DPAPI_PREFIX}{}", hex_encode(&protected))
+    }
+    #[cfg(not(windows))]
+    {
+        plain.to_string()
+    }
+}
+
+/// Decrypts a `dpapi:`-prefixed secret string via Windows DPAPI (`CryptUnprotectData`).
+/// Plaintext legacy values pass through untouched.
+pub fn unprotect_secret_at_rest(stored: &str) -> String {
+    let Some(hex_part) = stored.strip_prefix(DPAPI_PREFIX) else {
+        return stored.to_string();
+    };
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+        };
+        let Some(mut cipher) = hex_decode(hex_part) else {
+            return String::new();
+        };
+        let Ok(cb_data) = u32::try_from(cipher.len()) else {
+            return String::new();
+        };
+        let data_in = CRYPT_INTEGER_BLOB {
+            cbData: cb_data,
+            pbData: cipher.as_mut_ptr(),
+        };
+        let mut data_out = CRYPT_INTEGER_BLOB::default();
+        let ok = unsafe {
+            CryptUnprotectData(
+                &data_in,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+            .is_ok()
+        };
+        if !ok || data_out.pbData.is_null() {
+            return String::new();
+        }
+        let plain = unsafe {
+            std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
+        };
+        unsafe {
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                data_out.pbData as *mut std::ffi::c_void,
+            )));
+        }
+        String::from_utf8(plain).unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hex_part;
+        String::new()
+    }
+}
+
 fn fill_os_random(buf: &mut [u8]) -> bool {
     #[cfg(windows)]
     {
@@ -358,5 +482,21 @@ mod tests {
         assert!(!is_valid_loopback_host_header("evil.attacker:26538"));
         assert!(!is_valid_loopback_host_header("127.0.0.1.evil.com:26538"));
         assert!(!is_valid_loopback_host_header(""));
+    }
+
+    #[test]
+    fn dpapi_roundtrip_and_plaintext_passthrough() {
+        let legacy = "plaintext-legacy-secret";
+        assert_eq!(unprotect_secret_at_rest(legacy), legacy);
+
+        let secret = "ripepear-dpapi-test-token-42";
+        let protected = protect_secret_at_rest(secret);
+        #[cfg(windows)]
+        {
+            assert!(protected.starts_with(DPAPI_PREFIX));
+            assert!(!protected.contains(secret));
+            assert_eq!(protect_secret_at_rest(&protected), protected);
+        }
+        assert_eq!(unprotect_secret_at_rest(&protected), secret);
     }
 }

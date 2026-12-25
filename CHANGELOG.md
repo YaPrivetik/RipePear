@@ -2,6 +2,23 @@
 
 All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented in this file.
 
+## [0.4.1] - 2026-12-25
+
+### Security
+- **DPAPI At-Rest Secret Encryption**: Protected stored `config.json` secrets (API/MCP HMAC keys, Last.fm/ListenBrainz tokens, and credentialed proxy URLs) with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, `dpapi:` prefix), transparently decrypting legacy plaintext configs on load and upgrading them on save.
+- **CSPRNG & Mandatory Update Verification**: Replaced weak secret generation with `BCryptGenRandom`, added constant-time comparisons, strict release download URL validation, HTTPS redirect allowlist, and mandatory SHA-256 verification before staging updates (honoring explicit/system proxy before `.no_proxy()`).
+- **Hardened API & MCP Servers**: Removed wildcard CORS (and dropped unused `tower-http`), added strict loopback `Host` and `Origin` validation (MCP rejects `http://localhost:*` origins with `403`), enforced auth on non-loopback binds, defaulted `mcp-server` `authRequired` to `true`, closed unauthenticated `POST /auth/{id}` under `AUTH_AT_FIRST`, enforced strict `Mcp-Session-Id` checks (including mixed batches), added body/batch/response size caps, stdin line draining, read-only stdio config reloads, and refused leaking auto-loaded tokens to non-loopback `--mcp-url` overrides.
+- **IPC, Downloader & History Guards**: Kept `postIpc` private inside the injected frontend closure (no longer exposed on `window.__PEAR_CONTROL__`), gated `devtools` off by default (`default = []`), added Win32 `JobObjectGuard` (`KILL_ON_JOB_CLOSE`) and strict path/reserved-name guards to `downloader`, added `read_only_fallback` + CSV formula prefix `'` + M3U CRLF stripping to `local_history`, and enforced outbound URL allowlists/loopback checks in `integrations`, `sponsorblock`, `synced-lyrics`, and `scrobbler`.
+
+### Fixed
+- **Crash Safety & Win32 Lifecycle**: Fixed `auto_pause` hidden top-level `WS_OVERLAPPED` window (`WM_POWERBROADCAST`), `GetMessageW` `ret <= 0` handling, and `RegEnumKeyExW` buffer clamping; fixed late WebView2 `SuspendCompleted` desync; moved `rfd` dialogs off the UI thread with `FileDialogGuard`; removed UI-thread `block_on` when enabling `taskbar-mediacontrol`; deferred update relaunch until WebView2/runtime teardown; fixed Discord `activity_timeout_enabled` resurrection and 5s `SET_ACTIVITY` spam (plus clearing with last user config on shutdown); fixed `about:blank` URI handling in `--smoke-test`.
+- **Frontend DSP, DNT & UX**: Resumed `AudioContext` on bypass when playing and suspended new contexts created while paused; cached `audioGraphKey` to prevent mid-stream teardown; moved loudness normalization analyser to a pre-gain tap; deleted dead `src/plugins/do_not_track.rs` and ported full DNT parity (including `navigator.sendBeacon`) to `bridge.js`; fixed `#button-shape-like`, `repeat-mode`, `exponential-volume` inverse curve, physical `e.code` shortcut capture, language-switch re-render, dead toggles, missing plugin drawers, `Tab` focus trap, and Daylight Paper `.pear-fui-rack` contrast.
+
+### Changed & Optimized
+- **Measured Performance**: Headless `--api-only` Private Bytes reduced from `4.98 MiB` to `4.37 MiB` (`-12.2%`), `/api/v1/health` p99 latency reduced from `14.93 ms` to `2.24 ms` (`6.7x` faster), MCP `tools/list` p50 reduced from `1.82 ms` to `1.62 ms`.
+- **Frontend Overhead**: Throttled `timeUpdate` IPC (`1s` visible / `2s` hidden), gated `scrapeQueue()` on queue mutations, paused CSS animations in `pear-perf-mode`, deduplicated `backdrop-filter` passes, and offloaded Discord/Notifications/Tuna/Lumia to background workers.
+- **Expanded Tests**: Added `tests/security_and_contract_test.rs` and cleaned up `tests/chaos_and_lifecycle_test.rs` (**99** passing tests).
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

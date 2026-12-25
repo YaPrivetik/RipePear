@@ -47,6 +47,7 @@ pub enum UserEvent {
     DownloadFolderPicked(Option<std::path::PathBuf>),
     ThemeFilePicked(Option<std::path::PathBuf>),
     HistoryExportDone(Result<Option<String>, String>),
+    SyncMediaControls(Box<crate::song_info::PlayerState>),
     SmokeRunCheck,
     SmokeTimeout,
 }
@@ -1786,6 +1787,15 @@ pub fn run(args: CliArgs) -> i32 {
                         }
                     }
 
+                    UserEvent::SyncMediaControls(snap) => {
+                        if let Some(mc) = media_controls.as_mut() {
+                            if let Some(song) = &snap.current_song {
+                                mc.update_song(song);
+                            }
+                            mc.update_playback(snap.is_playing, snap.elapsed_seconds);
+                        }
+                    }
+
                     UserEvent::SmokeRunCheck => {
                         if let Some(js) = PlayerControlCommand::RunSmokeCheck.to_js() {
                             eval_script_resuming(&webview, &js, &mut diet, &proxy);
@@ -2575,17 +2585,13 @@ fn on_plugin_config_changed(
     } else if plugin_id == "taskbar-mediacontrol" {
         if cfg.is_plugin_enabled("taskbar-mediacontrol") {
             if media_controls.is_none() {
-                let mut mc = OsMediaControls::new(raw_hwnd(window), cmd_tx.clone());
+                *media_controls = Some(OsMediaControls::new(raw_hwnd(window), cmd_tx.clone()));
                 let player = plugin_mgr.player.clone();
-                if let Ok(snap) = tokio::runtime::Handle::current().block_on(async {
-                    Ok::<_, ()>(player.snapshot().await)
-                }) {
-                    if let Some(song) = &snap.current_song {
-                        mc.update_song(song);
-                    }
-                    mc.update_playback(snap.is_playing, snap.elapsed_seconds);
-                }
-                *media_controls = Some(mc);
+                let p = proxy.clone();
+                tokio::spawn(async move {
+                    let snap = player.snapshot().await;
+                    let _ = p.send_event(UserEvent::SyncMediaControls(Box::new(snap)));
+                });
             }
         } else if let Some(mut mc) = media_controls.take() {
             mc.detach();

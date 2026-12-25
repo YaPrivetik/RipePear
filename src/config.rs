@@ -226,6 +226,67 @@ impl AppConfig {
         DEFAULT_YTM_URL.to_string()
     }
 
+    fn transform_secret_fields(&mut self, f: fn(&str) -> String, encrypt_only_authed_proxy: bool) {
+        let transform_proxy = |raw: &mut String| {
+            if raw.is_empty() {
+                return;
+            }
+            if encrypt_only_authed_proxy {
+                let (_, had_auth) = crate::security::redact_proxy_url(raw);
+                if had_auth {
+                    *raw = f(raw);
+                }
+            } else {
+                *raw = f(raw);
+            }
+        };
+        transform_proxy(&mut self.options.proxy);
+
+        if let Some(obj) = self
+            .plugins
+            .get_mut("auth-proxy-adapter")
+            .and_then(|v| v.as_object_mut())
+            && let Some(raw) = obj.get("proxy").and_then(|v| v.as_str()).map(str::to_string)
+        {
+            let mut updated = raw;
+            transform_proxy(&mut updated);
+            obj.insert("proxy".to_string(), serde_json::Value::String(updated));
+        }
+        for plugin_id in ["api-server", "mcp-server"] {
+            if let Some(obj) = self.plugins.get_mut(plugin_id).and_then(|v| v.as_object_mut())
+                && let Some(raw) = obj.get("secret").and_then(|v| v.as_str()).map(str::to_string)
+                && !raw.is_empty()
+            {
+                obj.insert("secret".to_string(), serde_json::Value::String(f(&raw)));
+            }
+        }
+        if let Some(scrobblers) = self
+            .plugins
+            .get_mut("scrobbler")
+            .and_then(|v| v.as_object_mut())
+            .and_then(|m| m.get_mut("scrobblers"))
+            .and_then(|v| v.as_object_mut())
+        {
+            if let Some(lfm) = scrobblers.get_mut("lastfm").and_then(|v| v.as_object_mut()) {
+                for key in ["secret", "sessionKey"] {
+                    if let Some(raw) = lfm.get(key).and_then(|v| v.as_str()).map(str::to_string)
+                        && !raw.is_empty()
+                    {
+                        lfm.insert(key.to_string(), serde_json::Value::String(f(&raw)));
+                    }
+                }
+            }
+            if let Some(lb) = scrobblers
+                .get_mut("listenbrainz")
+                .and_then(|v| v.as_object_mut())
+                && let Some(raw) = lb.get("token").and_then(|v| v.as_str()).map(str::to_string)
+                && !raw.is_empty()
+            {
+                lb.insert("token".to_string(), serde_json::Value::String(f(&raw)));
+            }
+        }
+    }
+
     /// Returns a clone with backend secrets redacted for injection into `window.__PEAR_BOOTSTRAP__`.
     pub fn sanitized_for_frontend(&self) -> Self {
         let mut copy = self.clone();
@@ -487,6 +548,7 @@ impl ConfigStore {
                 AppConfig::default()
             }
         };
+        parsed.transform_secret_fields(crate::security::unprotect_secret_at_rest, false);
         parsed.ensure_default_plugins();
         let store = Self {
             config_dir,
@@ -548,10 +610,11 @@ impl ConfigStore {
     pub fn load_readonly_from_dir(dir: &Path) -> Self {
         let config_dir = dir.to_path_buf();
         let config_path = config_dir.join("config.json");
-        let parsed = fs::read_to_string(&config_path)
+        let mut parsed = fs::read_to_string(&config_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{FEFF}')).ok())
             .unwrap_or_default();
+        parsed.transform_secret_fields(crate::security::unprotect_secret_at_rest, false);
         Self {
             config_dir,
             config_path,
@@ -602,7 +665,8 @@ impl ConfigStore {
             warn!("config save Mutex poisoned; recovering inner guard");
             e.into_inner()
         });
-        let snapshot = self.get();
+        let mut snapshot = self.get();
+        snapshot.transform_secret_fields(crate::security::protect_secret_at_rest, true);
         let json = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         crate::security::write_bytes_atomic(&self.config_path, json.as_bytes(), "config.json")
@@ -949,5 +1013,42 @@ mod tests {
         assert_eq!(hist.max_entries, 500);
         let url_len = store.read_with(|c| c.url.len());
         assert_eq!(url_len, store.get().url.len());
+    }
+
+    #[test]
+    fn dpapi_encrypts_secrets_on_disk_and_roundtrips() {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::load_from_dir(tmp.path());
+        store.update(|c| {
+            c.options.proxy = "http://user:pw123@127.0.0.1:8080".into();
+            c.merge_plugin_patch("api-server", &serde_json::json!({ "secret": "api-secret-xyz" }));
+            c.merge_plugin_patch("mcp-server", &serde_json::json!({ "secret": "mcp-secret-abc" }));
+            c.merge_plugin_patch(
+                "scrobbler",
+                &serde_json::json!({
+                    "scrobblers": {
+                        "lastfm": { "secret": "lfm-sec-1", "sessionKey": "lfm-sk-2" },
+                        "listenbrainz": { "token": "lb-tok-3" }
+                    }
+                }),
+            );
+        });
+
+        let raw = fs::read_to_string(store.config_path()).unwrap();
+        #[cfg(windows)]
+        {
+            for leak in ["pw123", "api-secret-xyz", "mcp-secret-abc", "lfm-sec-1", "lfm-sk-2", "lb-tok-3"] {
+                assert!(!raw.contains(leak), "plaintext secret '{leak}' leaked to config.json on disk");
+            }
+            assert!(raw.contains("dpapi:"));
+        }
+
+        let reloaded = ConfigStore::load_from_dir(tmp.path()).get();
+        assert_eq!(reloaded.options.proxy, "http://user:pw123@127.0.0.1:8080");
+        assert_eq!(reloaded.plugins["api-server"]["secret"], "api-secret-xyz");
+        assert_eq!(reloaded.plugins["mcp-server"]["secret"], "mcp-secret-abc");
+        assert_eq!(reloaded.plugins["scrobbler"]["scrobblers"]["lastfm"]["secret"], "lfm-sec-1");
+        assert_eq!(reloaded.plugins["scrobbler"]["scrobblers"]["lastfm"]["sessionKey"], "lfm-sk-2");
+        assert_eq!(reloaded.plugins["scrobbler"]["scrobblers"]["listenbrainz"]["token"], "lb-tok-3");
     }
 }
