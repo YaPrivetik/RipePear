@@ -126,6 +126,7 @@ pub fn build_initialization_script_with_options(
   if (!__pearAllowed) return;\n\
   const __PEAR_BOOTSTRAP__ = {bootstrap_json};\n\
   const __PEAR_CORE_CSS__ = {core_css_json};\n\
+  let __pearInternalPostIpc = null;\n\
   {BRIDGE_JS}\n\
   {PLUGINS_JS}\n\
   {PLUGINS_EXTRA_JS}\n\

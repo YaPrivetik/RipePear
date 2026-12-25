@@ -26,9 +26,12 @@
     eqFilters: [],
     compressorNode: null,
     normGainNode: null,
+    normAnalyserNode: null,
     limiterNode: null,
     analyserNode: null,
     connectedVideo: null,
+    audioGraphKey: "",
+    lastSinkId: "",
     sbSegments: [],
     sbVideoId: "",
     currentVideoId: "",
@@ -65,6 +68,7 @@
     pillsAdaptRaf: 0,
     reattachTimers: [],
     navResizeObserver: null,
+    navObservedEls: null,
     navResizeBound: false,
     navAdaptRaf: 0,
     wheelBar: null,
@@ -73,6 +77,12 @@
     lyricsDragUp: null,
     activeDownloads: {},
   };
+
+  function sendIpc(payload) {
+    if (typeof __pearInternalPostIpc === "function") {
+      __pearInternalPostIpc(payload);
+    }
+  }
 
   function isRu() {
     const st = runtime.ctrl && runtime.ctrl.getState ? runtime.ctrl.getState() : null;
@@ -186,6 +196,9 @@
     if (runtime.normGainNode) {
       try { runtime.normGainNode.disconnect(); } catch (_) {}
     }
+    if (runtime.normAnalyserNode) {
+      try { runtime.normAnalyserNode.disconnect(); } catch (_) {}
+    }
     if (runtime.limiterNode) {
       try { runtime.limiterNode.disconnect(); } catch (_) {}
     }
@@ -206,7 +219,11 @@
         } catch (_) {}
         runtime.sourceNode = cachedSource;
         runtime.connectedVideo = video;
+        if (runtime.audioCtx.state === "suspended" && !video.paused) {
+          runtime.audioCtx.resume().catch(() => {});
+        }
       }
+      runtime.audioGraphKey = "";
       resetAudioProcessingNodes();
       return;
     }
@@ -216,6 +233,9 @@
     try {
       if (!runtime.audioCtx) {
         runtime.audioCtx = new AudioCtx();
+        if (video.paused && runtime.audioCtx.state === "running") {
+          runtime.audioCtx.suspend().catch(() => {});
+        }
       }
       if (runtime.audioCtx.state === "suspended" && !video.paused) {
         runtime.audioCtx.resume().catch(() => {});
@@ -246,6 +266,10 @@
       if (!runtime.normGainNode) {
         runtime.normGainNode = runtime.audioCtx.createGain();
       }
+      if (!runtime.normAnalyserNode) {
+        runtime.normAnalyserNode = runtime.audioCtx.createAnalyser();
+        runtime.normAnalyserNode.fftSize = 256;
+      }
       if (!runtime.limiterNode) {
         runtime.limiterNode = runtime.audioCtx.createDynamicsCompressor();
         runtime.limiterNode.threshold.value = -1.0;
@@ -259,51 +283,64 @@
         runtime.analyserNode.fftSize = 128;
       }
 
-      disconnectAudioNodes();
-      runtime.sourceNode = source;
-      runtime.connectedVideo = video;
+      const eqOn = isEnabled("equalizer");
+      const compOn = isEnabled("audio-compressor");
+      const normOn = isEnabled("loudness-normalization");
+      const vizOrSilenceOn = isEnabled("visualizer") || isEnabled("skip-silences");
+      const graphKey = `${eqOn ? 1 : 0}|${compOn ? 1 : 0}|${normOn ? 1 : 0}|${vizOrSilenceOn ? 1 : 0}`;
 
-      let prev = source;
-      if (isEnabled("equalizer")) {
-        prev.connect(runtime.preampNode);
-        prev = runtime.preampNode;
-        for (const f of runtime.eqFilters) {
-          prev.connect(f);
-          prev = f;
+      if (runtime.connectedVideo !== video || runtime.audioGraphKey !== graphKey) {
+        disconnectAudioNodes();
+        runtime.sourceNode = source;
+        runtime.connectedVideo = video;
+        runtime.audioGraphKey = graphKey;
+
+        let prev = source;
+        if (eqOn) {
+          prev.connect(runtime.preampNode);
+          prev = runtime.preampNode;
+          for (const f of runtime.eqFilters) {
+            prev.connect(f);
+            prev = f;
+          }
         }
-      }
-      if (isEnabled("audio-compressor")) {
-        prev.connect(runtime.compressorNode);
-        prev = runtime.compressorNode;
-      }
-      if (isEnabled("loudness-normalization")) {
-        prev.connect(runtime.normGainNode);
-        prev = runtime.normGainNode;
-        prev.connect(runtime.limiterNode);
-        prev = runtime.limiterNode;
-      } else if (runtime.normGainNode) {
+        if (compOn) {
+          prev.connect(runtime.compressorNode);
+          prev = runtime.compressorNode;
+        }
+        if (normOn) {
+          // Pre-gain side-branch tap prevents feedback loops inside loudness normalization.
+          prev.connect(runtime.normAnalyserNode);
+          prev.connect(runtime.normGainNode);
+          prev = runtime.normGainNode;
+          prev.connect(runtime.limiterNode);
+          prev = runtime.limiterNode;
+        } else if (runtime.normGainNode) {
+          runtime.normGainNode.gain.value = 1;
+        }
+        if (vizOrSilenceOn) {
+          prev.connect(runtime.analyserNode);
+          prev = runtime.analyserNode;
+        }
+        prev.connect(runtime.audioCtx.destination);
+      } else if (!normOn && runtime.normGainNode) {
         runtime.normGainNode.gain.value = 1;
       }
-      if (isEnabled("visualizer") || isEnabled("skip-silences") || isEnabled("loudness-normalization")) {
-        prev.connect(runtime.analyserNode);
-        prev = runtime.analyserNode;
-      }
-      prev.connect(runtime.audioCtx.destination);
 
-      // Apply Equalizer gains & preamp
+      // Apply Equalizer gains & preamp in-place
       const eq = pCfg("equalizer");
       const bands = Array.isArray(eq.bands) ? eq.bands : [];
       const preampDb = Number(eq.preampDb || 0);
       if (runtime.preampNode) {
-        runtime.preampNode.gain.value = isEnabled("equalizer") ? Math.pow(10, Math.max(-12, Math.min(12, preampDb)) / 20) : 1;
+        runtime.preampNode.gain.value = eqOn ? Math.pow(10, Math.max(-12, Math.min(12, preampDb)) / 20) : 1;
       }
       runtime.eqFilters.forEach((filter, i) => {
-        filter.gain.value = isEnabled("equalizer") ? Number(bands[i] || 0) : 0;
+        filter.gain.value = eqOn ? Number(bands[i] || 0) : 0;
       });
 
-      // Apply Audio Compressor
+      // Apply Audio Compressor in-place
       if (runtime.compressorNode) {
-        if (isEnabled("audio-compressor")) {
+        if (compOn) {
           const ac = pCfg("audio-compressor");
           const threshold = Number.isFinite(Number(ac.threshold)) ? Number(ac.threshold) : -24;
           const ratio = Number.isFinite(Number(ac.ratio)) ? Number(ac.ratio) : 6;
@@ -434,19 +471,46 @@
       runtime.navResizeBound = true;
       window.addEventListener("resize", scheduleNavbarAdaptivity, { passive: true });
     }
+    if (document.hidden) {
+      if (runtime.navResizeObserver) {
+        runtime.navResizeObserver.disconnect();
+        runtime.navResizeObserver = null;
+        runtime.navObservedEls = null;
+      }
+      return false;
+    }
     if (typeof ResizeObserver === "function") {
-      if (runtime.navResizeObserver) runtime.navResizeObserver.disconnect();
-      const ro = new ResizeObserver(scheduleNavbarAdaptivity);
       const navBar = document.querySelector("ytmusic-nav-bar");
       const searchBox = document.querySelector("ytmusic-search-box");
+      const prev = runtime.navObservedEls;
+      if (runtime.navResizeObserver && prev && prev.navBar === navBar && prev.searchBox === searchBox) {
+        return false;
+      }
+      if (runtime.navResizeObserver) runtime.navResizeObserver.disconnect();
+      const ro = new ResizeObserver(scheduleNavbarAdaptivity);
       if (navBar) ro.observe(navBar);
       if (searchBox) ro.observe(searchBox);
       runtime.navResizeObserver = ro;
+      runtime.navObservedEls = { navBar, searchBox };
+      return true;
     }
+    return false;
   }
 
   function ensureNavbarControls() {
     if (!document.body) return;
+    if (!isEnabled("navigation") && !isEnabled("in-app-menu") && !isEnabled("clock")) {
+      const old = document.getElementById("pear-nav-controls");
+      if (old) old.remove();
+      if (runtime.navResizeObserver) {
+        runtime.navResizeObserver.disconnect();
+        runtime.navResizeObserver = null;
+        runtime.navObservedEls = null;
+      }
+      runtime.lastNavSig = "";
+      syncClockTimer();
+      return;
+    }
     const posMode = String(pCfg("in-app-menu").position || "auto");
     const rightContent = document.querySelector("ytmusic-nav-bar .right-content");
     const leftContent = document.querySelector("ytmusic-nav-bar .left-content");
@@ -486,8 +550,7 @@
 
     if (container && runtime.lastNavSig === sig) {
       attachToAnchor(container);
-      ensureNavbarObservers();
-      scheduleNavbarAdaptivity();
+      if (ensureNavbarObservers()) scheduleNavbarAdaptivity();
       syncClockTimer();
       return;
     }
@@ -588,7 +651,16 @@
     const clamped = Math.max(0, Math.min(1, Number(vol)));
     runtime.lastCrossfadeVol = clamped;
     runtime.lastCrossfadeSetAt = performance.now();
-    video.volume = clamped;
+    window.__PEAR_INTERNAL_FADE__ = true;
+    try {
+      video.volume = clamped;
+    } finally {
+      setTimeout(() => {
+        if (!runtime.crossfadeTimer && !runtime.fadingOutActive) {
+          window.__PEAR_INTERNAL_FADE__ = false;
+        }
+      }, 60);
+    }
   }
 
   function resolveCrossfadeTargetVol(video) {
@@ -723,7 +795,7 @@
         if (e.button !== 0) return;
         if (e.target && e.target.closest && e.target.closest("button, input, a, select, .pear-resize-handle")) return;
         e.preventDefault();
-        if (ctrl) ctrl.postIpc({ type: "dragWindow" });
+        sendIpc({ type: "dragWindow" });
       });
 
       for (const dir of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
@@ -735,7 +807,7 @@
           if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
-          if (ctrl) ctrl.postIpc({ type: "dragResizeWindow", direction: dir });
+          sendIpc({ type: "dragResizeWindow", direction: dir });
         });
         root.appendChild(handle);
       }
@@ -747,6 +819,8 @@
       art.id = "pear-pip-art";
       art.className = "pear-pip-art";
       art.alt = "Album art";
+      art.onerror = () => { art.style.opacity = "0"; };
+      art.onload = () => { art.style.opacity = "1"; };
       bg.appendChild(art);
       root.appendChild(bg);
 
@@ -759,7 +833,7 @@
       exitBtn.setAttribute("aria-label", exitBtn.title);
       exitBtn.appendChild(makeSvg(["M18 6L6 18", "M6 6l12 12"], "pear-pill-ico"));
       exitBtn.addEventListener("click", () => {
-        if (ctrl) ctrl.postIpc({ type: "setPipMode", enabled: false });
+        sendIpc({ type: "setPipMode", enabled: false });
       });
       topBar.appendChild(exitBtn);
       root.appendChild(topBar);
@@ -853,8 +927,18 @@
     const titleEl = document.getElementById("pear-pip-title");
     const artistEl = document.getElementById("pear-pip-artist");
     if (song) {
-      if (art && song.imageSrc) art.src = song.imageSrc;
-      if (titleEl) titleEl.textContent = song.title || "Unknown Track";
+      if (art) {
+        if (song.imageSrc) {
+          if (art.getAttribute("src") !== song.imageSrc) {
+            art.style.opacity = "1";
+            art.src = song.imageSrc;
+          }
+        } else {
+          art.removeAttribute("src");
+          art.style.opacity = "0";
+        }
+      }
+      if (titleEl) titleEl.textContent = song.title || L("Неизвестный трек", "Unknown Track");
       if (artistEl) artistEl.textContent = song.artist || "YouTube Music";
     }
     const playBtn = document.getElementById("pear-pip-play");
@@ -882,7 +966,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && runtime.pipModeActive) {
-      if (runtime.ctrl) runtime.ctrl.postIpc({ type: "setPipMode", enabled: false });
+      sendIpc({ type: "setPipMode", enabled: false });
     }
   });
 
@@ -981,24 +1065,22 @@
         const idx = steps.findIndex((s) => Math.abs(s - rate) < 0.05);
         const next = steps[(idx + 1) % steps.length];
         const v = document.querySelector("video");
-        if (v) v.playbackRate = next;
+        if (v && !runtime.silenceSkipping) v.playbackRate = next;
         speedBtn.classList.remove("pear-ico-pop");
         void speedBtn.offsetWidth;
         speedBtn.classList.add("pear-ico-pop");
-        if (runtime.ctrl) {
-          runtime.ctrl.postIpc({
-            type: "updatePluginConfig",
-            plugin_id: "playback-speed",
-            patch: { playbackSpeed: next },
-          });
-        }
+        sendIpc({
+          type: "updatePluginConfig",
+          plugin_id: "playback-speed",
+          patch: { playbackSpeed: next },
+        });
       });
       wrap.appendChild(speedBtn);
       const v = document.querySelector("video");
-      if (v && Math.abs(v.playbackRate - rate) > 0.01) v.playbackRate = rate;
+      if (v && !runtime.silenceSkipping && Math.abs(v.playbackRate - rate) > 0.01) v.playbackRate = rate;
     } else {
       const v = document.querySelector("video");
-      if (v && v.playbackRate !== 1.0) v.playbackRate = 1.0;
+      if (v && !runtime.silenceSkipping && v.playbackRate !== 1.0) v.playbackRate = 1.0;
     }
     const vidEl = document.querySelector("video");
     if (vidEl) {
@@ -1025,7 +1107,7 @@
           return;
         }
         if (runtime.pipModeActive) {
-          if (runtime.ctrl) runtime.ctrl.postIpc({ type: "setPipMode", enabled: false });
+          sendIpc({ type: "setPipMode", enabled: false });
           return;
         }
         const v = document.querySelector("video");
@@ -1044,7 +1126,7 @@
             // Fall back to native frameless always-on-top PiP window on WebView2
           }
         }
-        if (runtime.ctrl) runtime.ctrl.postIpc({ type: "setPipMode", enabled: true });
+        sendIpc({ type: "setPipMode", enabled: true });
       });
       wrap.appendChild(pipBtn);
     }
@@ -1123,13 +1205,11 @@
             } catch (_) {}
           }
         }
-        if (runtime.ctrl) {
-          runtime.ctrl.postIpc({
-            type: "updatePluginConfig",
-            plugin_id: "video-toggle",
-            patch: { hideVideo: nextHidden },
-          });
-        }
+        sendIpc({
+          type: "updatePluginConfig",
+          plugin_id: "video-toggle",
+          patch: { hideVideo: nextHidden },
+        });
       });
       wrap.appendChild(vtBtn);
     }
@@ -1149,8 +1229,8 @@
           : Math.round(active.percent || 0) + "%";
         dlBtn.title = L("Нажмите, чтобы отменить загрузку", "Click to cancel download");
         dlBtn.addEventListener("click", () => {
-          if (runtime.ctrl && runtime.currentVideoId) {
-            runtime.ctrl.postIpc({ type: "cancelDownload", video_id: runtime.currentVideoId });
+          if (runtime.currentVideoId) {
+            sendIpc({ type: "cancelDownload", video_id: runtime.currentVideoId });
           }
         });
       } else {
@@ -1167,13 +1247,13 @@
               runtime.ctrl.showActionToast(
                 L("Скачивание: ", "Downloading: ") + song.title,
                 L("Отмена", "Cancel"),
-                () => runtime.ctrl.postIpc({ type: "cancelDownload", video_id: song.videoId }),
+                () => sendIpc({ type: "cancelDownload", video_id: song.videoId }),
                 5000
               );
             } else {
               runtime.ctrl.showToast(L("Запуск загрузки: ", "Starting download: ") + song.title, 2000);
             }
-            runtime.ctrl.postIpc({
+            sendIpc({
               type: "downloadSong",
               video_id: song.videoId,
               title: song.title || "",
@@ -1196,10 +1276,18 @@
   }
 
   function applyCustomOutputDevice(video) {
-    if (!video || !isEnabled("custom-output-device")) return;
-    const sinkId = pCfg("custom-output-device").sinkId;
-    if (sinkId && typeof video.setSinkId === "function") {
-      video.setSinkId(String(sinkId)).catch(() => {});
+    if (!video || typeof video.setSinkId !== "function") return;
+    if (!isEnabled("custom-output-device")) {
+      if (runtime.lastSinkId) {
+        runtime.lastSinkId = "";
+        video.setSinkId("").catch(() => {});
+      }
+      return;
+    }
+    const sinkId = String(pCfg("custom-output-device").sinkId || "");
+    if (sinkId !== runtime.lastSinkId) {
+      runtime.lastSinkId = sinkId;
+      video.setSinkId(sinkId).catch(() => {});
     }
   }
 
@@ -1218,8 +1306,25 @@
     }
   }
 
+  function applyVideoToggleState() {
+    if (!isEnabled("video-toggle")) return;
+    const vt = pCfg("video-toggle");
+    const hidden = Boolean(vt.hideVideo);
+    if (vt.reduceQualityWhenHidden !== false && hidden) {
+      const player = document.getElementById("movie_player");
+      if (player && typeof player.setPlaybackQualityRange === "function") {
+        try {
+          player.setPlaybackQualityRange("small", "small");
+        } catch (_) {}
+      }
+    }
+  }
+
   function applyQualityChanger() {
     if (!isEnabled("quality-changer")) return;
+    if (isEnabled("video-toggle") && Boolean(pCfg("video-toggle").hideVideo) && pCfg("video-toggle").reduceQualityWhenHidden !== false) {
+      return;
+    }
     const q = String(pCfg("quality-changer").quality || "hd1080");
     const player = document.getElementById("movie_player");
     if (player && typeof player.setPlaybackQualityRange === "function") {
@@ -1235,7 +1340,7 @@
       if (old) old.remove();
       return;
     }
-    const header = document.querySelector("ytmusic-detail-header-renderer #buttons, ytmusic-responsive-header-renderer .actions-container");
+    const header = document.querySelector("ytmusic-detail-header-renderer #buttons, ytmusic-responsive-header-renderer .actions-container, ytmusic-responsive-header-renderer .action-buttons");
     if (!header || document.getElementById("pear-album-actions-btn")) return;
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1246,8 +1351,19 @@
     txt.textContent = L("Перемешать", "Shuffle");
     btn.appendChild(txt);
     btn.addEventListener("click", () => {
-      const shuf = header.querySelector("yt-button-renderer button[aria-label*='Shuffle'], yt-button-shape button");
-      if (shuf) shuf.click();
+      const candidates = header.querySelectorAll("yt-button-renderer button, yt-button-shape button, button");
+      let matched = null;
+      for (let i = 0; i < candidates.length; i++) {
+        const b = candidates[i];
+        if (b === btn) continue;
+        const label = ((b.getAttribute("aria-label") || "") + " " + (b.textContent || "")).toLowerCase();
+        if (label.includes("shuffle") || label.includes("перемеш")) {
+          matched = b;
+          break;
+        }
+      }
+      if (matched) matched.click();
+      else if (runtime.ctrl && typeof runtime.ctrl.shuffle === "function") runtime.ctrl.shuffle();
     });
     header.appendChild(btn);
   }
@@ -1278,10 +1394,11 @@
       e.preventDefault();
       const step = (Number(pCfg("precise-volume").steps || 2) / 100);
       const delta = e.deltaY < 0 ? step : -step;
-      const next = Math.max(0, Math.min(1, v.volume + delta));
-      v.volume = next;
-      v.muted = next === 0;
-      if (runtime.ctrl) runtime.ctrl.showToast(L("Громкость: ", "Volume: ") + Math.round(next * 100) + "%", 900);
+      const curLin = window.__PEAR_PLUGINS__ ? window.__PEAR_PLUGINS__.invertVolumeCurve(v.volume) : v.volume;
+      const nextLin = Math.max(0, Math.min(1, curLin + delta));
+      v.volume = window.__PEAR_PLUGINS__ ? window.__PEAR_PLUGINS__.applyVolumeCurve(nextLin) : nextLin;
+      v.muted = nextLin === 0;
+      if (runtime.ctrl) runtime.ctrl.showToast(L("Громкость: ", "Volume: ") + Math.round(nextLin * 100) + "%", 900);
     };
     bar.addEventListener("wheel", handler, { passive: false });
     runtime.wheelBar = bar;
@@ -1393,13 +1510,11 @@
         if (runtime.config.plugins["synced-lyrics"]) {
           runtime.config.plugins["synced-lyrics"].source = nextSrc;
         }
-        if (runtime.ctrl) {
-          runtime.ctrl.postIpc({
-            type: "updatePluginConfig",
-            plugin_id: "synced-lyrics",
-            patch: { source: nextSrc },
-          });
-        }
+        sendIpc({
+          type: "updatePluginConfig",
+          plugin_id: "synced-lyrics",
+          patch: { source: nextSrc },
+        });
         runtime.lyricsData = null;
         runtime.lyricsError = "";
         runtime.activeLyricIdx = -1;
@@ -1434,13 +1549,11 @@
         if (runtime.config.plugins["synced-lyrics"]) {
           runtime.config.plugins["synced-lyrics"].timingOffset = next;
         }
-        if (runtime.ctrl) {
-          runtime.ctrl.postIpc({
-            type: "updatePluginConfig",
-            plugin_id: "synced-lyrics",
-            patch: { timingOffset: next },
-          });
-        }
+        sendIpc({
+          type: "updatePluginConfig",
+          plugin_id: "synced-lyrics",
+          patch: { timingOffset: next },
+        });
         const readEl = document.getElementById("pear-lyrics-offset-val");
         if (readEl) readEl.textContent = (next >= 0 ? "+" : "") + next.toFixed(2) + "s";
         const v = document.querySelector("video");
@@ -1497,13 +1610,11 @@
           panel.style.bottom = "";
         }
         dockBtn.textContent = nextDocked ? L("Окно", "Float") : L("Закрепить", "Dock");
-        if (runtime.ctrl) {
-          runtime.ctrl.postIpc({
-            type: "updatePluginConfig",
-            plugin_id: "synced-lyrics",
-            patch: { docked: nextDocked },
-          });
-        }
+        sendIpc({
+          type: "updatePluginConfig",
+          plugin_id: "synced-lyrics",
+          patch: { docked: nextDocked },
+        });
       });
 
       const closeBtn = document.createElement("button");
@@ -1528,12 +1639,22 @@
       header.appendChild(titleRow);
       header.appendChild(controls);
 
-      // Drag support when floating
+      // Drag support when floating (window listeners attached only while dragging)
       let dragging = false;
       let startX = 0;
       let startY = 0;
       let origLeft = 0;
       let origTop = 0;
+      const detachDragListeners = () => {
+        if (runtime.lyricsDragMove) {
+          window.removeEventListener("mousemove", runtime.lyricsDragMove);
+          runtime.lyricsDragMove = null;
+        }
+        if (runtime.lyricsDragUp) {
+          window.removeEventListener("mouseup", runtime.lyricsDragUp);
+          runtime.lyricsDragUp = null;
+        }
+      };
       header.addEventListener("mousedown", (e) => {
         if (panel.classList.contains("docked") || e.target.closest("button, select")) return;
         dragging = true;
@@ -1546,22 +1667,22 @@
         panel.style.bottom = "auto";
         panel.style.left = origLeft + "px";
         panel.style.top = origTop + "px";
+        detachDragListeners();
+        runtime.lyricsDragMove = (ev) => {
+          if (!dragging) return;
+          const maxLeft = Math.max(8, window.innerWidth - panel.offsetWidth - 8);
+          const maxTop = Math.max(8, window.innerHeight - panel.offsetHeight - 8);
+          panel.style.left = Math.max(8, Math.min(maxLeft, origLeft + (ev.clientX - startX))) + "px";
+          panel.style.top = Math.max(8, Math.min(maxTop, origTop + (ev.clientY - startY))) + "px";
+        };
+        runtime.lyricsDragUp = () => {
+          dragging = false;
+          detachDragListeners();
+        };
+        window.addEventListener("mousemove", runtime.lyricsDragMove);
+        window.addEventListener("mouseup", runtime.lyricsDragUp);
         e.preventDefault();
       });
-      if (runtime.lyricsDragMove) window.removeEventListener("mousemove", runtime.lyricsDragMove);
-      if (runtime.lyricsDragUp) window.removeEventListener("mouseup", runtime.lyricsDragUp);
-      runtime.lyricsDragMove = (e) => {
-        if (!dragging) return;
-        const maxLeft = Math.max(8, window.innerWidth - panel.offsetWidth - 8);
-        const maxTop = Math.max(8, window.innerHeight - panel.offsetHeight - 8);
-        panel.style.left = Math.max(8, Math.min(maxLeft, origLeft + (e.clientX - startX))) + "px";
-        panel.style.top = Math.max(8, Math.min(maxTop, origTop + (e.clientY - startY))) + "px";
-      };
-      runtime.lyricsDragUp = () => {
-        dragging = false;
-      };
-      window.addEventListener("mousemove", runtime.lyricsDragMove);
-      window.addEventListener("mouseup", runtime.lyricsDragUp);
 
       const body = document.createElement("div");
       body.id = "pear-lyrics-body";
@@ -1630,7 +1751,7 @@
         });
         body.appendChild(row);
       });
-    } else if (data.plainLyrics) {
+    } else if (data.plainLyrics && pCfg("synced-lyrics").showLyricsEvenIfInexact !== false) {
       const pre = document.createElement("div");
       pre.className = "pear-lyric-line";
       pre.textContent = data.plainLyrics;
@@ -1665,8 +1786,9 @@
     body.querySelectorAll(".pear-lyric-line").forEach((el, idx) => {
       const isAct = idx === active;
       el.classList.toggle("active", isAct);
-      if (isAct && typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ block: "center", behavior: "smooth" });
+      if (isAct && typeof body.scrollTo === "function") {
+        const targetTop = Math.max(0, el.offsetTop - (body.clientHeight / 2) + (el.offsetHeight / 2));
+        body.scrollTo({ top: targetTop, behavior: "smooth" });
       }
     });
   }
@@ -1817,13 +1939,42 @@
           count++;
         }
         if (count > 0) {
-          r = Math.round(r / count);
-          g = Math.round(g / count);
-          b = Math.round(b / count);
-          const accent = `rgb(${r}, ${g}, ${b})`;
+          r = Math.round(r / count) / 255;
+          g = Math.round(g / count) / 255;
+          b = Math.round(b / count) / 255;
+          const max = Math.max(r, g, b);
+          const min = Math.min(r, g, b);
+          let h = 0;
+          let s = 0;
+          let l = (max + min) / 2;
+          if (max !== min) {
+            const d = max - min;
+            s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+            if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+            else if (max === g) h = (b - r) / d + 2;
+            else h = (r - g) / d + 4;
+            h /= 6;
+          }
+          s = Math.max(0.28, Math.min(0.85, s));
+          l = Math.max(0.42, Math.min(0.72, l));
+          const hue2rgb = (p, q, t) => {
+            let tt = t;
+            if (tt < 0) tt += 1;
+            if (tt > 1) tt -= 1;
+            if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+            if (tt < 1 / 2) return q;
+            if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+            return p;
+          };
+          const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+          const p = 2 * l - q;
+          const cr = Math.round(hue2rgb(p, q, h + 1 / 3) * 255);
+          const cg = Math.round(hue2rgb(p, q, h) * 255);
+          const cb = Math.round(hue2rgb(p, q, h - 1 / 3) * 255);
+          const accent = `rgb(${cr}, ${cg}, ${cb})`;
           runtime.cachedAccent = accent;
           document.documentElement.style.setProperty("--pear-album-accent", accent);
-          document.documentElement.style.setProperty("--pear-album-glow", `rgba(${r}, ${g}, ${b}, 0.28)`);
+          document.documentElement.style.setProperty("--pear-album-glow", `rgba(${cr}, ${cg}, ${cb}, 0.28)`);
         }
       } catch (_) {}
     };
@@ -1836,13 +1987,25 @@
     if (e.shiftKey) parts.push("shift");
     if (e.altKey) parts.push("alt");
     if (e.metaKey) parts.push("super");
-    let k = (e.key || "").toLowerCase();
-    if (k === " ") k = "space";
-    else if (k === "arrowleft") k = "left";
-    else if (k === "arrowright") k = "right";
-    else if (k === "arrowup") k = "up";
-    else if (k === "arrowdown") k = "down";
-    if (!["control", "shift", "alt", "meta"].includes(k)) {
+    const code = e.code || "";
+    let k = "";
+    if (/^Key[A-Z]$/.test(code)) k = code.slice(3).toLowerCase();
+    else if (/^Digit[0-9]$/.test(code)) k = code.slice(5);
+    else if (/^F([1-9]|1[0-2])$/.test(code)) k = code.toLowerCase();
+    else if (code === "Space") k = "space";
+    else if (code === "ArrowLeft") k = "left";
+    else if (code === "ArrowRight") k = "right";
+    else if (code === "ArrowUp") k = "up";
+    else if (code === "ArrowDown") k = "down";
+    else {
+      k = (e.key || "").toLowerCase();
+      if (k === " ") k = "space";
+      else if (k === "arrowleft") k = "left";
+      else if (k === "arrowright") k = "right";
+      else if (k === "arrowup") k = "up";
+      else if (k === "arrowdown") k = "down";
+    }
+    if (!["control", "shift", "alt", "meta"].includes(k) && k) {
       parts.push(k);
     }
     return parts.join("+");
@@ -1913,7 +2076,22 @@
       renderLyricsPanel();
       renderSponsorBlockBar();
       ensureAlbumActions();
+      applyVideoToggleState();
       applyQualityChanger();
+      if (
+        isEnabled("synced-lyrics") &&
+        !runtime.lyricsData &&
+        !runtime.lyricsLoading &&
+        runtime.currentVideoId &&
+        runtime.ctrl &&
+        typeof runtime.ctrl.requestLyrics === "function"
+      ) {
+        if (runtime.ctrl.requestLyrics()) {
+          runtime.lyricsLoading = true;
+          runtime.lyricsError = "";
+          renderLyricsPanel();
+        }
+      }
       if (!isEnabled("crossfade") && (runtime.crossfadeTimer || runtime.fadingOutActive || runtime.pendingFadeIn)) {
         if (runtime.crossfadeTimer) {
           clearInterval(runtime.crossfadeTimer);
@@ -1927,6 +2105,7 @@
         runtime.pendingFadeIn = false;
         runtime.fadeOutFloorVol = null;
         runtime.userTargetVolume = null;
+        window.__PEAR_INTERNAL_FADE__ = false;
       }
       const v = document.querySelector("video");
       if (v) {
@@ -1959,7 +2138,9 @@
         setTimeout(() => video.pause(), 50);
       }
       if (isEnabled("playback-speed")) {
-        video.playbackRate = Number(pCfg("playback-speed").playbackSpeed || 1.0);
+        if (!runtime.silenceSkipping) {
+          video.playbackRate = Number(pCfg("playback-speed").playbackSpeed || 1.0);
+        }
         const varispeed = Boolean(pCfg("playback-speed").varispeed);
         video.preservesPitch = !varispeed;
         video.webkitPreservesPitch = !varispeed;
@@ -1995,7 +2176,9 @@
       ensureAudioGraph(video);
       applyCustomOutputDevice(video);
       applyCaptionsSelector(video);
+      applyVideoToggleState();
       applyQualityChanger();
+      renderSponsorBlockBar();
       updateVisualizerLoop();
       for (const ext of window.__PEAR_PLUGINS_EXT__) {
         if (typeof ext.onVideoAttached === "function") ext.onVideoAttached(video, runtime.config, runtime.ctrl);
@@ -2018,7 +2201,14 @@
     onVisibilityChanged(hidden) {
       syncClockTimer();
       updateVisualizerLoop();
-      if (!hidden) {
+      if (hidden) {
+        if (runtime.navResizeObserver) {
+          runtime.navResizeObserver.disconnect();
+          runtime.navResizeObserver = null;
+          runtime.navObservedEls = null;
+        }
+      } else {
+        if (ensureNavbarObservers()) scheduleNavbarAdaptivity();
         const st = runtime.ctrl && runtime.ctrl.getState ? runtime.ctrl.getState() : null;
         if (st && st.currentSong && st.currentSong.imageSrc) {
           sampleAlbumColor(st.currentSong.imageSrc);
@@ -2051,10 +2241,16 @@
       return {
         audioCtx: runtime.audioCtx,
         analyserNode: runtime.analyserNode,
+        normAnalyserNode: runtime.normAnalyserNode,
         normGainNode: runtime.normGainNode,
         eqFilters: runtime.eqFilters,
         preampNode: runtime.preampNode,
       };
+    },
+    checkAutoConfirmDialog() {
+      for (const ext of window.__PEAR_PLUGINS_EXT__) {
+        if (typeof ext.checkAutoConfirmDialog === "function") ext.checkAutoConfirmDialog();
+      }
     },
     getRuntime() {
       return runtime;
@@ -2197,7 +2393,7 @@
               if (runtime.ctrl && sbCfg.showSkipToast !== false) {
                 if (typeof runtime.ctrl.showActionToast === "function") {
                   runtime.ctrl.showActionToast(
-                    "Skipped " + seg.category + " segment",
+                    L("Пропущен сегмент: ", "Skipped segment: ") + seg.category,
                     L("Отменить", "Undo"),
                     () => {
                       runtime.skippedUndoKeys.add(key);
@@ -2207,7 +2403,7 @@
                     3500
                   );
                 } else {
-                  runtime.ctrl.showToast("Skipped " + seg.category + " segment", 1800);
+                  runtime.ctrl.showToast(L("Пропущен сегмент: ", "Skipped segment: ") + seg.category, 1800);
                 }
               }
             }
@@ -2308,6 +2504,10 @@
     applyVolumeCurve(linear) {
       if (!isEnabled("exponential-volume")) return linear;
       return Math.pow(Math.max(0, Math.min(1, linear)), 2.2);
+    },
+    invertVolumeCurve(curved) {
+      if (!isEnabled("exponential-volume")) return curved;
+      return Math.pow(Math.max(0, Math.min(1, curved)), 1 / 2.2);
     },
   };
 })();
