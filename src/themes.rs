@@ -801,6 +801,14 @@ ytmusic-chip-cloud-chip-renderer[is-selected] a.ytmusic-chip-cloud-chip-renderer
   color: #181715 !important;
 }
 
+.pear-fui-rack .pear-btn,
+.pear-fui-rack .pear-chip,
+.pear-fui-rack .pear-meta-tag {
+  background: rgba(230, 237, 243, 0.08) !important;
+  border-color: rgba(230, 237, 243, 0.22) !important;
+  color: #e6edf3 !important;
+}
+
 .pear-btn:hover,
 .pear-cfg-btn:hover,
 .pear-cfg-btn[aria-expanded="true"] {

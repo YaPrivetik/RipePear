@@ -5,7 +5,7 @@ use tracing::warn;
 
 use crate::config::AppConfig;
 use crate::i18n::{Language, tr};
-use crate::plugins::registry;
+use crate::plugins::registry::{self, PluginCategory};
 
 #[derive(Debug, Clone)]
 pub enum MenuAction {
@@ -45,12 +45,21 @@ impl AppMenuBar {
         let _ = plugins_sub.append(&open_settings_item);
         let _ = plugins_sub.append(&PredefinedMenuItem::separator());
 
-        for p in registry::catalog() {
-            let checked = cfg.is_plugin_enabled(p.id);
-            let item = CheckMenuItem::new(p.localized_name(lang), true, checked, None);
-            actions.insert(item.id().clone(), MenuAction::TogglePlugin(p.id.to_string()));
-            plugin_checks.insert(p.id.to_string(), item.clone());
-            let _ = plugins_sub.append(&item);
+        for (cat, label_key) in [
+            (PluginCategory::CoreUi, "settings.cat_core_ui"),
+            (PluginCategory::AudioPlayback, "settings.cat_audio"),
+            (PluginCategory::Integrations, "settings.cat_integrations"),
+            (PluginCategory::PrivacyPerformance, "settings.cat_privacy"),
+        ] {
+            let cat_sub = Submenu::new(tr(lang, label_key), true);
+            for p in registry::catalog().iter().filter(|p| p.category == cat) {
+                let checked = cfg.is_plugin_enabled(p.id);
+                let item = CheckMenuItem::new(p.localized_name(lang), true, checked, None);
+                actions.insert(item.id().clone(), MenuAction::TogglePlugin(p.id.to_string()));
+                plugin_checks.insert(p.id.to_string(), item.clone());
+                let _ = cat_sub.append(&item);
+            }
+            let _ = plugins_sub.append(&cat_sub);
         }
         let _ = plugins_sub.append(&PredefinedMenuItem::separator());
         let quit_item = MenuItem::new(tr(lang, "menu.quit"), true, None);
@@ -88,12 +97,17 @@ impl AppMenuBar {
         // View submenu
         let view_sub = Submenu::new(tr(lang, "menu.view"), true);
         let reload = MenuItem::new(tr(lang, "menu.reload"), true, None);
-        let devtools = MenuItem::new(tr(lang, "menu.devtools"), true, None);
         let fullscreen = MenuItem::new(tr(lang, "menu.fullscreen"), true, None);
         actions.insert(reload.id().clone(), MenuAction::Reload);
-        actions.insert(devtools.id().clone(), MenuAction::ToggleDevTools);
         actions.insert(fullscreen.id().clone(), MenuAction::ToggleFullscreen);
-        let _ = view_sub.append_items(&[&reload, &devtools, &fullscreen]);
+        let _ = view_sub.append(&reload);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            let devtools = MenuItem::new(tr(lang, "menu.devtools"), true, None);
+            actions.insert(devtools.id().clone(), MenuAction::ToggleDevTools);
+            let _ = view_sub.append(&devtools);
+        }
+        let _ = view_sub.append(&fullscreen);
         let _ = menu.append(&view_sub);
 
         // Navigation submenu
