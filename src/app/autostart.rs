@@ -60,8 +60,20 @@ pub fn set_start_at_login(enabled: bool) {
             match std::env::current_exe() {
                 Ok(exe) => {
                     let wide_raw: Vec<u16> = exe.as_os_str().encode_wide().collect();
+                    let verbatim_unc: [u16; 8] = [
+                        b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16,
+                        b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16,
+                    ];
                     let verbatim_prefix: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-                    let exe_slice = if wide_raw.starts_with(&verbatim_prefix) {
+                    let normalized: Vec<u16>;
+                    let exe_slice = if wide_raw.starts_with(&verbatim_unc) {
+                        let mut v = Vec::with_capacity(wide_raw.len().saturating_sub(6));
+                        v.push(b'\\' as u16);
+                        v.push(b'\\' as u16);
+                        v.extend_from_slice(&wide_raw[8..]);
+                        normalized = v;
+                        &normalized[..]
+                    } else if wide_raw.starts_with(&verbatim_prefix) {
                         &wide_raw[4..]
                     } else {
                         &wide_raw[..]
@@ -72,8 +84,15 @@ pub fn set_start_at_login(enabled: bool) {
                     cmd_w.push(b'"' as u16);
                     cmd_w.push(0);
 
+                    let Some(byte_len) = cmd_w.len().checked_mul(2) else {
+                        warn!("Autostart path length overflow");
+                        unsafe {
+                            let _ = RegCloseKey(hkey);
+                        }
+                        return;
+                    };
                     let bytes = unsafe {
-                        std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2)
+                        std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, byte_len)
                     };
                     let res = unsafe {
                         RegSetValueExW(

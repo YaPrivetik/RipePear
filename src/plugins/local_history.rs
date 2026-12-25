@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -136,18 +135,40 @@ pub struct HistoryStore {
 impl HistoryStore {
     pub fn load(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let entries = match fs::read_to_string(&path) {
-            Ok(raw) => {
+        let mut raw_opt = None;
+        for attempt in 0..3 {
+            match fs::read_to_string(&path) {
+                Ok(raw) => {
+                    raw_opt = Some(raw);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    if attempt == 2 {
+                        warn!("Failed to read history.json at {:?}: {}", path, e);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        let entries = match raw_opt {
+            Some(raw) => {
                 let clean = raw.trim_start_matches('\u{FEFF}');
                 match serde_json::from_str::<VecDeque<HistoryEntry>>(clean) {
                     Ok(list) => list,
                     Err(e) => {
-                        warn!("Corrupt history.json at {:?}, resetting: {}", path, e);
+                        warn!("Corrupt history.json at {:?}, backing up & resetting: {}", path, e);
+                        let corrupt = path.with_file_name("history.json.corrupt");
+                        if !corrupt.exists() {
+                            let _ = fs::rename(&path, &corrupt)
+                                .or_else(|_| fs::copy(&path, &corrupt).map(|_| ()));
+                        }
                         VecDeque::new()
                     }
                 }
             }
-            Err(_) => VecDeque::new(),
+            None => VecDeque::new(),
         };
         Self { path, entries }
     }
@@ -201,11 +222,10 @@ impl HistoryStore {
         (self.path.clone(), self.entries.iter().cloned().collect())
     }
 
-    pub fn save_entries_atomic(path: &Path, entries: &[HistoryEntry]) {
-        let Ok(json) = serde_json::to_vec(entries) else {
-            return;
-        };
-        Self::write_bytes_atomic(path, &json);
+    pub fn save_entries_atomic(path: &Path, entries: &[HistoryEntry]) -> std::io::Result<()> {
+        let json = serde_json::to_vec(entries)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::security::write_bytes_atomic(path, &json, "history")
     }
 
     pub fn export_json(&self) -> String {
@@ -214,11 +234,16 @@ impl HistoryStore {
 
     pub fn export_csv(&self) -> String {
         fn csv_cell(raw: &str) -> String {
-            let needs_quote = raw.contains([',', '"', '\n', '\r']);
+            let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{raw}")
+            } else {
+                raw.to_string()
+            };
+            let needs_quote = neutralized.contains([',', '"', '\n', '\r']);
             if !needs_quote {
-                return raw.to_string();
+                return neutralized;
             }
-            let escaped = raw.replace('"', "\"\"");
+            let escaped = neutralized.replace('"', "\"\"");
             format!("\"{escaped}\"")
         }
 
@@ -249,7 +274,8 @@ impl HistoryStore {
             };
             let title = e.title.replace(['\r', '\n'], " ");
             let artist = e.artist.replace(['\r', '\n'], " ");
-            out.push_str(&format!("#EXTINF:{dur},{artist} - {title}\n{}\n", e.url));
+            let url = e.url.replace(['\r', '\n'], "");
+            out.push_str(&format!("#EXTINF:{dur},{artist} - {title}\n{url}\n"));
         }
         out
     }
@@ -258,30 +284,8 @@ impl HistoryStore {
         let Ok(json) = serde_json::to_vec(&self.entries) else {
             return;
         };
-        Self::write_bytes_atomic(&self.path, &json);
-    }
-
-    fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
-        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
-        if let Some(parent) = path.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            warn!("Failed to create history dir {:?}: {}", parent, e);
-            return;
-        }
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp = path.with_file_name(format!("history.{pid}.{seq}.tmp"));
-        if let Err(e) = fs::write(&tmp, bytes) {
-            warn!("Failed to write temp history {:?}: {}", tmp, e);
-            return;
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(path);
-            if let Err(e2) = fs::rename(&tmp, path) {
-                warn!("Failed to save history {:?}: {} / {}", path, e, e2);
-                let _ = fs::remove_file(&tmp);
-            }
+        if let Err(e) = crate::security::write_bytes_atomic(&self.path, &json, "history") {
+            warn!("Failed to save history {:?}: {}", self.path, e);
         }
     }
 }
@@ -350,14 +354,14 @@ mod tests {
         assert!(!path.exists(), "in-memory record must not perform disk I/O");
 
         let (snap_path, snap_entries) = store.persistence_snapshot();
-        HistoryStore::save_entries_atomic(&snap_path, &snap_entries);
+        HistoryStore::save_entries_atomic(&snap_path, &snap_entries).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains('\n'), "persisted history.json must be compact JSON");
         assert_eq!(HistoryStore::load(&path).query(None, 10).1, 2);
 
         store.clear_in_memory();
         let (snap_path, snap_entries) = store.persistence_snapshot();
-        HistoryStore::save_entries_atomic(&snap_path, &snap_entries);
+        HistoryStore::save_entries_atomic(&snap_path, &snap_entries).unwrap();
         assert_eq!(HistoryStore::load(&path).query(None, 10).1, 0);
     }
 }

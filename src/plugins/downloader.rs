@@ -39,30 +39,17 @@ impl Default for DownloaderConfig {
 }
 
 pub fn is_valid_video_id(id: &str) -> bool {
-    let v = id.trim();
-    (1..=32).contains(&v.len())
-        && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    crate::security::is_valid_video_id(id)
 }
 
-/// Replaces filesystem-unsafe characters in track filenames.
-pub fn sanitize_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '%')
-            || ch.is_control()
-        {
-            out.push('_');
-        } else {
-            out.push(ch);
-        }
-    }
-    let truncated: String = out.chars().take(180).collect();
-    let trimmed = truncated.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    if trimmed.is_empty() {
+fn trim_and_guard_stem(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let no_dash = trimmed.trim_start_matches(['-', ' ', '.']);
+    let final_stem = no_dash.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if final_stem.is_empty() {
         return "track".to_string();
     }
-    let stem = trimmed.split('.').next().unwrap_or("");
+    let stem = final_stem.split('.').next().unwrap_or("");
     let upper = stem.to_ascii_uppercase();
     let is_windows_reserved = matches!(
         upper.as_str(),
@@ -90,10 +77,26 @@ pub fn sanitize_filename(name: &str) -> String {
             | "LPT9"
     );
     if is_windows_reserved {
-        format!("_{trimmed}")
+        format!("_{final_stem}")
     } else {
-        trimmed.to_string()
+        final_stem.to_string()
     }
+}
+
+/// Replaces filesystem-unsafe characters in track filenames.
+pub fn sanitize_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '%')
+            || ch.is_control()
+        {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let truncated: String = out.chars().take(180).collect();
+    trim_and_guard_stem(&truncated)
 }
 
 pub fn render_filename(template: &str, artist: &str, title: &str) -> String {
@@ -119,14 +122,47 @@ pub fn parse_yt_dlp_progress(line: &str) -> Option<f32> {
     }
 }
 
-pub async fn download_with_yt_dlp(
-    video_id: &str,
-    title: &str,
-    artist: &str,
-    cfg: &DownloaderConfig,
-) -> Result<PathBuf, String> {
-    let (_tx, rx) = watch::channel(false);
-    download_with_yt_dlp_progress(video_id, title, artist, cfg, rx, |_, _| {}).await
+#[cfg(windows)]
+struct JobObjectGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl JobObjectGuard {
+    fn attach_child(child: &tokio::process::Child) -> Option<Self> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        let raw_pid_handle = child.raw_handle()?;
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_ok();
+            let proc_handle = windows::Win32::Foundation::HANDLE(raw_pid_handle);
+            if !set_ok || AssignProcessToJobObject(job, proc_handle).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobObjectGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 pub async fn download_with_yt_dlp_progress<F>(
@@ -157,6 +193,9 @@ where
     } else {
         cfg.download_folder.trim().to_string()
     };
+    if !crate::security::is_safe_local_dir_path(&folder_str) {
+        return Err("Rejected unsafe download folder path".to_string());
+    }
     let folder = PathBuf::from(&folder_str);
     let folder_for_create = folder.clone();
     tokio::task::spawn_blocking(move || std::fs::create_dir_all(&folder_for_create))
@@ -170,7 +209,8 @@ where
         .saturating_sub(16)
         .clamp(24, 180);
     if base_name.chars().count() > max_stem {
-        base_name = base_name.chars().take(max_stem).collect();
+        let cut: String = base_name.chars().take(max_stem).collect();
+        base_name = trim_and_guard_stem(&cut);
     }
     let output_file_tpl = format!("{base_name}.%(ext)s");
     let url = format!("https://music.youtube.com/watch?v={}", video_id.trim());
@@ -190,7 +230,9 @@ where
     cmd.kill_on_drop(true);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    cmd.arg("--newline")
+    cmd.arg("--ignore-config")
+        .arg("--no-exec")
+        .arg("--newline")
         .arg("--progress")
         .arg("--no-playlist")
         .arg("--extract-audio")
@@ -204,6 +246,7 @@ where
         .arg(folder.as_os_str())
         .arg("-o")
         .arg(&output_file_tpl)
+        .arg("--")
         .arg(&url);
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -213,12 +256,26 @@ where
             format!("yt-dlp failed to start: {e}")
         }
     })?;
+    #[cfg(windows)]
+    let _job_guard = JobObjectGuard::attach_child(&child);
+
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
+        let mut buf = Vec::with_capacity(8 * 1024);
+        if let Some(mut pipe) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < 64 * 1024 {
+                            let take = (64 * 1024 - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
         }
         buf
     });
@@ -232,11 +289,15 @@ where
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
                 let _ = child.kill().await;
+                stderr_task.abort();
+                let _ = child.wait().await;
                 return Err("yt-dlp timed out after 10 minutes".to_string());
             }
             res = cancel_rx.changed() => {
                 if res.is_ok() && *cancel_rx.borrow() {
                     let _ = child.kill().await;
+                    stderr_task.abort();
+                    let _ = child.wait().await;
                     return Err("Download cancelled".to_string());
                 }
             }
@@ -311,6 +372,7 @@ mod tests {
         assert!(is_valid_video_id("MV_3Dpw-BRY"));
         assert!(!is_valid_video_id(""));
         assert!(!is_valid_video_id("   "));
+        assert!(!is_valid_video_id("short"));
         assert!(!is_valid_video_id("--exec calc"));
         assert!(!is_valid_video_id("../secret"));
         assert!(!is_valid_video_id(&"a".repeat(33)));

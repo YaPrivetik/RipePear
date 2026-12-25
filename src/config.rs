@@ -47,20 +47,16 @@ pub struct AppOptions {
     pub auto_updates: bool,
     pub always_on_top: bool,
     pub hide_menu: bool,
-    pub hide_menu_warned: bool,
     pub start_at_login: bool,
     pub disable_hardware_acceleration: bool,
     pub remove_upgrade_button: bool,
-    pub restart_on_config_changes: bool,
     pub tray_click_play_pause: bool,
-    pub auto_reset_app_cache: bool,
     pub resume_on_start: bool,
     pub like_buttons: String,
     pub swap_like_buttons_order: bool,
     pub proxy: String,
     pub starting_page: String,
     pub override_user_agent: bool,
-    pub use_podcast_participant_as_artist: bool,
     pub themes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_window_title: Option<String>,
@@ -75,20 +71,16 @@ impl Default for AppOptions {
             auto_updates: true,
             always_on_top: false,
             hide_menu: false,
-            hide_menu_warned: false,
             start_at_login: false,
             disable_hardware_acceleration: false,
             remove_upgrade_button: false,
-            restart_on_config_changes: false,
             tray_click_play_pause: false,
-            auto_reset_app_cache: false,
             resume_on_start: true,
             like_buttons: String::new(),
             swap_like_buttons_order: false,
             proxy: String::new(),
             starting_page: String::new(),
             override_user_agent: false,
-            use_podcast_participant_as_artist: false,
             themes: Vec::new(),
             custom_window_title: None,
         }
@@ -199,10 +191,22 @@ impl AppConfig {
 
     /// Returns the startup URL taking `resumeOnStart` and `startingPage` into account.
     pub fn effective_startup_url(&self, cli_override: Option<&str>) -> String {
+        self.effective_startup_url_validated(cli_override, false)
+    }
+
+    pub fn effective_startup_url_validated(
+        &self,
+        cli_override: Option<&str>,
+        allow_local_and_about: bool,
+    ) -> String {
         if let Some(raw) = cli_override {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                return normalize_ytm_url(trimmed);
+                let normalized = normalize_ytm_url(trimmed);
+                if allow_local_and_about || is_valid_ytm_url(&normalized) {
+                    return normalized;
+                }
+                warn!("Rejected untrusted CLI startup URL: {}", normalized);
             }
         }
         if !self.options.starting_page.trim().is_empty() {
@@ -225,6 +229,22 @@ impl AppConfig {
     /// Returns a clone with backend secrets redacted for injection into `window.__PEAR_BOOTSTRAP__`.
     pub fn sanitized_for_frontend(&self) -> Self {
         let mut copy = self.clone();
+        let (clean_proxy, had_proxy_auth) = crate::security::redact_proxy_url(&copy.options.proxy);
+        if had_proxy_auth {
+            copy.options.proxy = clean_proxy;
+        }
+        if let Some(proxy_obj) = copy
+            .plugins
+            .get_mut("auth-proxy-adapter")
+            .and_then(|v| v.as_object_mut())
+            && let Some(raw) = proxy_obj.get("proxy").and_then(|v| v.as_str()).map(str::to_string)
+        {
+            let (clean, had_auth) = crate::security::redact_proxy_url(&raw);
+            if had_auth {
+                proxy_obj.insert("proxy".to_string(), serde_json::Value::String(clean));
+                proxy_obj.insert("hasProxyAuth".to_string(), serde_json::Value::Bool(true));
+            }
+        }
         if let Some(api_obj) = copy.plugins.get_mut("api-server").and_then(|v| v.as_object_mut()) {
             let has_secret = api_obj
                 .get("secret")
@@ -318,6 +338,7 @@ pub struct ConfigStore {
     inner: Arc<RwLock<AppConfig>>,
     version: Arc<AtomicU64>,
     save_lock: Arc<Mutex<()>>,
+    read_only_fallback: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ConfigStore {
@@ -408,8 +429,32 @@ impl ConfigStore {
             warn!("Failed to create config directory {:?}: {}", config_dir, e);
         }
         let config_path = config_dir.join("config.json");
-        let mut parsed = match fs::read_to_string(&config_path) {
-            Ok(raw) => {
+        let mut read_only_fallback = false;
+        let mut is_missing = false;
+        let mut last_read_err = None;
+        let mut raw_opt = None;
+        for attempt in 0..3 {
+            match fs::read_to_string(&config_path) {
+                Ok(raw) => {
+                    raw_opt = Some(raw);
+                    last_read_err = None;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    is_missing = true;
+                    last_read_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_read_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        let mut parsed = match raw_opt {
+            Some(raw) => {
                 let clean = raw.trim_start_matches('\u{FEFF}');
                 match serde_json::from_str::<AppConfig>(clean) {
                     Ok(cfg) => cfg,
@@ -424,7 +469,17 @@ impl ConfigStore {
                     }
                 }
             }
-            Err(_) => AppConfig::default(),
+            None if is_missing => AppConfig::default(),
+            None => {
+                if let Some(e) = last_read_err {
+                    warn!(
+                        "Failed to read config.json at {:?} ({}); using in-memory defaults without overwriting",
+                        config_path, e
+                    );
+                }
+                read_only_fallback = true;
+                AppConfig::default()
+            }
         };
         parsed.ensure_default_plugins();
         let store = Self {
@@ -433,8 +488,9 @@ impl ConfigStore {
             inner: Arc::new(RwLock::new(parsed)),
             version: Arc::new(AtomicU64::new(0)),
             save_lock: Arc::new(Mutex::new(())),
+            read_only_fallback: Arc::new(std::sync::atomic::AtomicBool::new(read_only_fallback)),
         };
-        if !store.config_path.exists() {
+        if is_missing && !store.config_path.exists() {
             let _ = store.save();
         }
         store
@@ -502,54 +558,23 @@ impl ConfigStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
-
+        if self.read_only_fallback.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config.json unreadable at startup; refusing to overwrite with defaults",
+            ));
+        }
         let _save_guard = self.save_lock.lock().unwrap_or_else(|e| {
             warn!("config save Mutex poisoned; recovering inner guard");
             e.into_inner()
         });
-        fs::create_dir_all(&self.config_dir)?;
         let snapshot = self.get();
         let json = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .config_dir
-            .join(format!("config.json.{}.{}.tmp", std::process::id(), seq));
-        {
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-        }
-
-        let mut last_err = None;
-        for attempt in 0..5 {
-            match fs::rename(&tmp_path, &self.config_path) {
-                Ok(()) => {
-                    debug!("Saved config to {:?}", self.config_path);
-                    return Ok(());
-                }
-                Err(e)
-                    if attempt < 4
-                        && (e.kind() == std::io::ErrorKind::PermissionDenied
-                            || e.raw_os_error() == Some(32)
-                            || e.raw_os_error() == Some(5)) =>
-                {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("config rename failed")))
+        crate::security::write_bytes_atomic(&self.config_path, json.as_bytes(), "config.json")
+            .inspect(|()| {
+                debug!("Saved config to {:?}", self.config_path);
+            })
     }
 
     /// Reads valid `.css` theme files referenced in `options.themes` (regular files <= 2 MiB).
@@ -567,6 +592,10 @@ impl ConfigStore {
                 } else {
                     warn!("Rejected unknown builtin theme: {}", theme_path);
                 }
+                continue;
+            }
+            if crate::security::is_unc_or_traversal_path(&theme_path) {
+                warn!("Rejected unsafe theme path: {}", theme_path);
                 continue;
             }
             let path = Path::new(&theme_path);

@@ -17,7 +17,7 @@ name = "ripepear"
 path = "src/main.rs"
 
 [features]
-default = ["devtools"]
+default = []
 devtools = ["wry/devtools"]
 
 [dependencies]
@@ -49,10 +49,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Dwm",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Registry",
     "Win32_System_Console",
-    "Win32_UI_Shell",
     "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_ToolHelp",
     "UI_Notifications",
