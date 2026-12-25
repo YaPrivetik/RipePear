@@ -7,11 +7,11 @@
 
 Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): built on native OS WebViews (`tao` + `wry`) with 51 built-in plugins, 4 built-in CSS themes (`OLED Obsidian`, `Warm Vinyl`, `Nordic Slate`, `Daylight Paper`), full Russian/English UI localization, a frameless resizable Mini-Player, native always-on-top Picture-in-Picture, an async HTTP/WebSocket remote control API, a Model Context Protocol (MCP) server for AI agents, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
 
-> **Early Release Notice:** `RipePear` is under active development (`v0.4.0`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
+> **Early Release Notice:** `RipePear` is under active development (`v0.5.0`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
 
 ## Quick Download
 
-1. Download `ripepear.exe` (`6.39 MB`) from [GitHub Releases](https://github.com/YaPrivetik/RipePear/releases/latest).
+1. Download `ripepear.exe` (`6.4 MB`) from [GitHub Releases](https://github.com/YaPrivetik/RipePear/releases/latest).
 2. Run the executable directly on Windows 10/11 (uses the built-in Microsoft Edge WebView2 Runtime).
 
 ## Pear Desktop (Electron) vs RipePear
@@ -20,7 +20,7 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 |---|---|---|
 | **Core Stack** | Electron (Node.js + bundled Chromium) | Rust (`tao` + `wry` + `tokio` + `axum`) |
 | **WebView Engine** | Bundled Chromium | OS native WebView (Edge WebView2 on Windows) |
-| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `6.39 MB` single binary |
+| **Executable Size** | `238.47 MB` EXE (`399.34 MB` unpacked) | `6.4 MB` single binary |
 | **Plugins** | JS/TS in Node.js | Native async Rust (`tokio`) + 51 built-in plugins |
 | **Audio DSP Overhead** | Depends on loaded scripts | Lazy `AudioContext` (initialized only when EQ/Compressor/Normalization/Visualizer/Skip-Silences are enabled) |
 | **Remote API (`26538`)** | Fastify / Node.js | `axum` HTTP + WebSocket with `--api-only` headless mode |
@@ -41,14 +41,14 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 | **Headless `--api-only`** | - | `16.58 MB` / `5.12 MB`, `0%` | `16.58 MB` / `5.12 MB` |
 
 - **Memory savings vs Electron**: `-44.6%` Working Set (`-41.7%` Private) in Active GUI, `-31.9%` Working Set (`-39.3%` Private) when Minimized.
-- **Headless API throughput (`--api-only`, measured on `v0.2.0`)**: `1,194.6 req/s`, avg `0.812 ms` (p95 `1.175 ms`, p99 `1.478 ms`).
+- **Headless API latency (`--api-only`, measured on `v0.4.0` post-hardening)**: `/api/v1/health` `p50=1.27 ms` / `p95=1.68 ms` / `p99=2.24 ms`, MCP `tools/list` (`7,167 B`) `p50=1.62 ms` / `p95=2.19 ms` / `p99=2.20 ms`, `4.37 MiB` Private / `13.24 MiB` WS.
 
 ## Architecture
 
 - **Window & WebView**: `tao` + `wry` using native Edge WebView2 with tray memory trimming (`MemoryUsageLevel::Low`, `TrySuspend`).
 - **Event-Driven Backend**: Multi-threaded `tokio` runtime with `broadcast::Sender<PlayerEvent>` and `Arc<RwLock<PlayerState>>`.
-- **Trusted-Types-Safe Frontend**: Embedded vanilla JS/CSS (`innerHTML`-free), lazy `AudioContext`, and a two-pane Settings modal (`Ctrl+,`).
-- **Hardened IPC & API**: Origin-validated WebView IPC and MCP endpoints, secret-redacted frontend bootstrap, per-install HMAC-SHA256 secrets for `api-server` and `mcp-server`, and native WinRT toast notifications.
+- **Trusted-Types-Safe Frontend**: Embedded vanilla JS/CSS (`innerHTML`-free, private IPC closure), lazy `AudioContext` with pre-gain loudness tap, and a two-pane Settings modal (`Ctrl+,`).
+- **Hardened IPC, Updates & API**: Origin/Host-validated WebView IPC and API/MCP endpoints (no wildcard CORS), DPAPI-encrypted secrets at rest in `config.json`, per-install `BCryptGenRandom` HMAC-SHA256 tokens, mandatory SHA-256 + Ed25519 `.sig` update verification, and native WinRT toast notifications.
 
 ## Requirements & Build
 
@@ -93,9 +93,9 @@ Press `Ctrl+,` (or click `Settings` in the navbar) to browse, search (`/`), swit
 
 When `api-server` is enabled (or with `--api-only`), the server listens on `127.0.0.1:26538`:
 
-1. Request a token (under `AUTH_AT_FIRST`, or copy one directly in Settings):
+1. Under `AUTH_AT_FIRST` (default), copy a Bearer token from Settings → API Server (unauthenticated `POST /auth/{id}` is rejected with `401`). For open loopback access, switch Auth Strategy to `NONE`:
    ```powershell
-   curl.exe -X POST http://127.0.0.1:26538/auth/my-client
+   curl.exe -X POST http://127.0.0.1:26538/auth/my-client -H "Authorization: Bearer <existingToken>"
    ```
 2. Use `Authorization: Bearer <accessToken>` with:
    - `GET /api/v1/health`, `/api/v1/song` (includes `elapsedMilliseconds`), `/api/v1/queue`, `/api/v1/volume`, `/api/v1/repeat-mode`, `/api/v1/shuffle`, `/api/v1/like-state`, `/api/v1/plugins`
@@ -108,7 +108,7 @@ Enable **MCP Server (AI Agent Bridge)** in Settings (`Ctrl+,` → Integrations) 
 
 - **Streamable HTTP endpoint**: `http://127.0.0.1:26539/mcp` (health check at `GET /mcp/health`, session teardown via `DELETE /mcp`).
 - **Stdio bridge**: run `ripepear.exe --mcp-stdio` (auto-reads endpoint & Bearer token from `config.json`; override with `--mcp-url <URL>`, `--mcp-token <TOKEN>`, or `--config-dir <PATH>`).
-- **Authentication**: optional Bearer token on loopback (**Require Bearer Token** / `authRequired` toggle in Settings, automatically enforced on non-loopback hosts), with one-click **Copy MCP Config JSON**, **Copy Bearer Token**, and **Copy Endpoint URL** buttons in Settings.
+- **Authentication**: Bearer token required by default (`authRequired: true`, toggleable on loopback and automatically enforced on non-loopback hosts), with one-click **Copy MCP Config JSON**, **Copy Bearer Token**, and **Copy Endpoint URL** buttons in Settings.
 
 Example MCP client configuration (use **Copy MCP Config JSON** in Settings to auto-fill the full executable path and Bearer header):
 

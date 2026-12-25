@@ -2,15 +2,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 
 use crate::config::ConfigStore;
@@ -55,35 +55,11 @@ impl Default for ApiServerConfig {
 }
 
 fn generate_random_secret_hex() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let mut hasher = Sha256::new();
-    for _ in 0..4 {
-        let rs = RandomState::new();
-        hasher.update(rs.build_hasher().finish().to_le_bytes());
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    let stack_marker = 0u8;
-    hasher.update((&stack_marker as *const u8 as usize).to_le_bytes());
-
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    crate::security::generate_random_hex(32)
 }
 
 pub fn ensure_secret(config_store: &ConfigStore) -> String {
-    let cur: ApiServerConfig = config_store.get().plugin_config("api-server");
+    let cur: ApiServerConfig = config_store.plugin_config("api-server");
     if !cur.secret.trim().is_empty() && cur.secret != LEGACY_DEFAULT_SECRET {
         return cur.secret;
     }
@@ -94,6 +70,37 @@ pub fn ensure_secret(config_store: &ConfigStore) -> String {
             cfg.set_plugin_config("api-server", &api_cfg);
         }
         api_cfg.secret
+    })
+}
+
+/// Registers `client_id` in `authorized_clients` (enforcing `MAX_AUTHORIZED_CLIENTS`) and returns its Bearer token.
+pub fn register_client_and_issue_token(
+    store: &ConfigStore,
+    client_id: &str,
+) -> Result<String, StatusCode> {
+    let trimmed = client_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let secret = ensure_secret(store);
+    store.update_if(|cfg| {
+        let mut api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
+        let mut dirty = false;
+        if api_cfg.secret.trim().is_empty() || api_cfg.secret == LEGACY_DEFAULT_SECRET {
+            api_cfg.secret = secret.clone();
+            dirty = true;
+        }
+        if !api_cfg.authorized_clients.iter().any(|c| c == trimmed) {
+            if api_cfg.authorized_clients.len() >= MAX_AUTHORIZED_CLIENTS {
+                return (false, Err(StatusCode::TOO_MANY_REQUESTS));
+            }
+            api_cfg.authorized_clients.push(trimmed.to_string());
+            dirty = true;
+        }
+        if dirty {
+            cfg.set_plugin_config("api-server", &api_cfg);
+        }
+        (dirty, Ok(issue_token(&api_cfg.secret, trimmed)))
     })
 }
 
@@ -111,17 +118,35 @@ fn reject_browser_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
     }
 }
 
+async fn guard_host_and_origin(
+    State(state): State<Arc<ApiState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
+    if crate::security::is_loopback_host(&cfg.hostname)
+        && let Some(host_hdr) = req.headers().get(axum::http::header::HOST)
+    {
+        let Ok(host_str) = host_hdr.to_str() else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if !crate::security::is_valid_loopback_host_header(host_str) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    reject_browser_origin(req.headers())?;
+    Ok(next.run(req).await)
+}
+
 pub fn is_allowed_remote_command(cmd: &PlayerControlCommand) -> bool {
     !matches!(
         cmd,
         PlayerControlCommand::Navigate(_)
             | PlayerControlCommand::BridgeRpc { .. }
             | PlayerControlCommand::Reload
-            | PlayerControlCommand::ForceReload
             | PlayerControlCommand::OpenSettings
             | PlayerControlCommand::SyncConfig
             | PlayerControlCommand::PluginConfigChanged(_)
-            | PlayerControlCommand::InjectThemes
             | PlayerControlCommand::RunSmokeCheck
     )
 }
@@ -175,9 +200,14 @@ pub fn issue_token(secret: &str, client_id: &str) -> String {
 }
 
 fn check_auth(headers: &HeaderMap, state: &ApiState) -> Result<(), StatusCode> {
-    let cfg: ApiServerConfig = state.config_store.get().plugin_config("api-server");
-    if cfg.auth_strategy == AuthStrategy::None {
+    let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
+    let enforce =
+        cfg.auth_strategy != AuthStrategy::None || !crate::security::is_loopback_host(&cfg.hostname);
+    if !enforce {
         return Ok(());
+    }
+    if cfg.secret.trim().is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
     }
     let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) else {
         return Err(StatusCode::UNAUTHORIZED);
@@ -203,14 +233,7 @@ fn check_auth(headers: &HeaderMap, state: &ApiState) -> Result<(), StatusCode> {
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::security::constant_time_eq(a, b)
 }
 
 #[derive(Debug, Serialize)]
@@ -264,11 +287,15 @@ struct PlayPlaylistPayload {
     playlist_id: String,
 }
 
+#[derive(Clone, Copy)]
+struct HeadlessFlag(bool);
+
 pub fn build_router(state: ApiState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    build_router_with_options(state, false)
+}
+
+pub fn build_router_with_options(state: ApiState, headless: bool) -> Router {
+    let shared = Arc::new(state);
     let ws_permits = Arc::new(tokio::sync::Semaphore::new(32));
 
     Router::new()
@@ -299,13 +326,18 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/play-index", post(play_index_handler))
         .route("/api/v1/search", post(search_handler))
         .route("/api/v1/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&shared),
+            guard_host_and_origin,
+        ))
+        .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(axum::Extension(ws_permits))
-        .layer(cors)
-        .with_state(Arc::new(state))
+        .layer(axum::Extension(HeadlessFlag(headless)))
+        .with_state(shared)
 }
 
 pub async fn bind_listener(cfg: &ApiServerConfig) -> std::io::Result<(tokio::net::TcpListener, SocketAddr)> {
-    let addr = crate::plugins::mcp_server::format_bind_addr(&cfg.hostname, cfg.port);
+    let addr = crate::security::format_bind_addr(&cfg.hostname, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let local = listener.local_addr()?;
     info!("API server listening on http://{}", local);
@@ -316,17 +348,25 @@ pub async fn serve_with_listener(
     listener: tokio::net::TcpListener,
     state: ApiState,
 ) -> std::io::Result<()> {
-    let app = build_router(state);
+    serve_with_listener_options(listener, state, false).await
+}
+
+pub async fn serve_with_listener_options(
+    listener: tokio::net::TcpListener,
+    state: ApiState,
+    headless: bool,
+) -> std::io::Result<()> {
+    let app = build_router_with_options(state, headless);
     axum::serve(listener, app).await
 }
 
 async fn health_handler(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
-    let snap = state.player.snapshot().await;
+    let (playing, has_song) = state.player.health_status().await;
     Json(serde_json::json!({
         "status": "ok",
         "apiVersion": API_VERSION,
-        "playing": snap.is_playing,
-        "hasSong": snap.current_song.is_some(),
+        "playing": playing,
+        "hasSong": has_song,
     }))
 }
 
@@ -336,27 +376,22 @@ async fn auth_client_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<AuthResponse>, StatusCode> {
     reject_browser_origin(&headers)?;
+    let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
+    if !crate::security::is_loopback_host(&cfg.hostname) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Zero-interaction self-minting is disabled under AuthAtFirst; caller must already hold a valid token
+    // copied from RipePear Settings -> API Server.
+    if cfg.auth_strategy == AuthStrategy::AuthAtFirst {
+        check_auth(&headers, &state)?;
+    }
     let trimmed = id.trim().to_string();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let store = state.config_store.clone();
     let token_res = tokio::task::spawn_blocking(move || {
-        let secret = ensure_secret(&store);
-        store.update(|cfg| {
-            let mut api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
-            if api_cfg.secret.trim().is_empty() || api_cfg.secret == LEGACY_DEFAULT_SECRET {
-                api_cfg.secret = secret.clone();
-            }
-            if !api_cfg.authorized_clients.contains(&trimmed) {
-                if api_cfg.authorized_clients.len() >= MAX_AUTHORIZED_CLIENTS {
-                    return Err(StatusCode::TOO_MANY_REQUESTS);
-                }
-                api_cfg.authorized_clients.push(trimmed.clone());
-                cfg.set_plugin_config("api-server", &api_cfg);
-            }
-            Ok(issue_token(&api_cfg.secret, &trimmed))
-        })
+        register_client_and_issue_token(&store, &trimmed)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
@@ -405,8 +440,8 @@ async fn get_volume_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &state)?;
-    let snap = state.player.snapshot().await;
-    Ok(Json(snap.volume))
+    let vol = state.player.volume().await;
+    Ok(Json(vol))
 }
 
 async fn get_repeat_handler(
@@ -414,8 +449,8 @@ async fn get_repeat_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &state)?;
-    let snap = state.player.snapshot().await;
-    Ok(Json(serde_json::json!({ "mode": snap.repeat_mode })))
+    let mode = state.player.repeat_mode().await;
+    Ok(Json(serde_json::json!({ "mode": mode })))
 }
 
 async fn get_shuffle_handler(
@@ -423,8 +458,8 @@ async fn get_shuffle_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &state)?;
-    let snap = state.player.snapshot().await;
-    Ok(Json(serde_json::json!({ "state": snap.shuffle })))
+    let shuffle = state.player.shuffle().await;
+    Ok(Json(serde_json::json!({ "state": shuffle })))
 }
 
 async fn get_like_state_handler(
@@ -432,8 +467,8 @@ async fn get_like_state_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &state)?;
-    let snap = state.player.snapshot().await;
-    Ok(Json(serde_json::json!({ "state": snap.like_state })))
+    let like_state = state.player.like_state().await;
+    Ok(Json(serde_json::json!({ "state": like_state })))
 }
 
 async fn get_plugins_handler(
@@ -457,7 +492,10 @@ async fn get_plugins_handler(
     Ok(Json(list))
 }
 
-fn dispatch_cmd(state: &ApiState, cmd: PlayerControlCommand) -> StatusCode {
+fn dispatch_cmd(state: &ApiState, cmd: PlayerControlCommand, headless: bool) -> StatusCode {
+    if headless {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     match state.cmd_tx.try_send(cmd) {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -473,99 +511,106 @@ fn dispatch_cmd(state: &ApiState, cmd: PlayerControlCommand) -> StatusCode {
 
 async fn previous_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Previous))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Previous, headless.0))
 }
 
 async fn next_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Next))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Next, headless.0))
 }
 
 async fn play_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Play))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Play, headless.0))
 }
 
 async fn pause_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Pause))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Pause, headless.0))
 }
 
 async fn play_playlist_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(payload): Json<PlayPlaylistPayload>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    reject_browser_origin(&headers)?;
     let pid = payload.playlist_id.trim();
-    let valid = (2..=128).contains(&pid.len())
-        && pid
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !valid {
+    if !crate::security::is_valid_playlist_id(pid) {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::PlayPlaylist(pid.to_string()),
+        headless.0,
     ))
 }
 
 async fn toggle_play_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::TogglePlay))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::TogglePlay, headless.0))
 }
 
 async fn like_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Like))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Like, headless.0))
 }
 
 async fn dislike_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Dislike))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Dislike, headless.0))
 }
 
 async fn shuffle_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::Shuffle))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::Shuffle, headless.0))
 }
 
 async fn toggle_mute_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::ToggleMute))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::ToggleMute, headless.0))
 }
 
 async fn set_volume_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(body): Json<VolumePayload>,
 ) -> Result<StatusCode, StatusCode> {
@@ -573,11 +618,13 @@ async fn set_volume_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::SetVolume(body.volume.min(100)),
+        headless.0,
     ))
 }
 
 async fn seek_to_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(body): Json<SeekPayload>,
 ) -> Result<StatusCode, StatusCode> {
@@ -588,11 +635,13 @@ async fn seek_to_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::SeekTo(body.seconds),
+        headless.0,
     ))
 }
 
 async fn switch_repeat_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     body: Option<Json<RepeatPayload>>,
 ) -> Result<StatusCode, StatusCode> {
@@ -600,7 +649,7 @@ async fn switch_repeat_handler(
     let mode = match body {
         Some(Json(p)) if p.mode.is_some() => p.mode,
         Some(Json(p)) if p.iteration.is_some() => {
-            let mut m = state.player.snapshot().await.repeat_mode;
+            let mut m = state.player.repeat_mode().await;
             for _ in 0..p.iteration.unwrap_or(1).min(3) {
                 m = m.next();
             }
@@ -608,27 +657,34 @@ async fn switch_repeat_handler(
         }
         _ => None,
     };
-    Ok(dispatch_cmd(&state, PlayerControlCommand::SwitchRepeat(mode)))
+    Ok(dispatch_cmd(
+        &state,
+        PlayerControlCommand::SwitchRepeat(mode),
+        headless.0,
+    ))
 }
 
 async fn go_back_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::GoBack))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::GoBack, headless.0))
 }
 
 async fn go_forward_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
-    Ok(dispatch_cmd(&state, PlayerControlCommand::GoForward))
+    Ok(dispatch_cmd(&state, PlayerControlCommand::GoForward, headless.0))
 }
 
 async fn fullscreen_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(body): Json<FullscreenPayload>,
 ) -> Result<StatusCode, StatusCode> {
@@ -636,17 +692,19 @@ async fn fullscreen_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::SetFullscreen(body.state),
+        headless.0,
     ))
 }
 
 async fn add_queue_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(body): Json<AddQueuePayload>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
     let vid = body.video_id.trim();
-    if !crate::plugins::mcp_server::is_valid_video_id(vid) {
+    if !crate::security::is_valid_video_id(vid) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let insert_next = body
@@ -659,11 +717,13 @@ async fn add_queue_handler(
             video_id: vid.to_string(),
             insert_next,
         },
+        headless.0,
     ))
 }
 
 async fn delete_queue_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     Path(index): Path<usize>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<StatusCode, StatusCode> {
@@ -671,11 +731,13 @@ async fn delete_queue_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::RemoveFromQueue(index),
+        headless.0,
     ))
 }
 
 async fn play_index_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(body): Json<PlayIndexPayload>,
 ) -> Result<StatusCode, StatusCode> {
@@ -683,11 +745,13 @@ async fn play_index_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::PlayQueueIndex(body.index),
+        headless.0,
     ))
 }
 
 async fn search_handler(
     headers: HeaderMap,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
     Json(body): Json<SearchPayload>,
 ) -> Result<StatusCode, StatusCode> {
@@ -699,6 +763,7 @@ async fn search_handler(
     Ok(dispatch_cmd(
         &state,
         PlayerControlCommand::Search(query.to_string()),
+        headless.0,
     ))
 }
 
@@ -706,12 +771,9 @@ async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     axum::Extension(ws_permits): axum::Extension<Arc<tokio::sync::Semaphore>>,
+    axum::Extension(headless): axum::Extension<HeadlessFlag>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let cfg: ApiServerConfig = state.config_store.get().plugin_config("api-server");
-    if cfg.auth_strategy == AuthStrategy::None {
-        reject_browser_origin(&headers)?;
-    }
     check_auth(&headers, &state)?;
     let permit = ws_permits
         .try_acquire_owned()
@@ -719,13 +781,14 @@ async fn ws_handler(
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| handle_ws(socket, state, permit)))
+        .on_upgrade(move |socket| handle_ws(socket, state, permit, headless.0)))
 }
 
 async fn handle_ws(
     mut socket: WebSocket,
     state: Arc<ApiState>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    headless: bool,
 ) {
     let snap = state.player.snapshot().await;
     if let Ok(initial) = serde_json::to_string(&serde_json::json!({
@@ -748,8 +811,21 @@ async fn handle_ws(
     }
 
     let mut rx = state.player.subscribe();
+    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    ping_interval.tick().await;
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        socket.send(Message::Ping(axum::body::Bytes::new())),
+                    ).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(evt) => {
@@ -774,7 +850,19 @@ async fn handle_ws(
                         if let Ok(cmd) = serde_json::from_str::<PlayerControlCommand>(&txt)
                             && is_allowed_remote_command(&cmd)
                         {
-                            let _ = state.cmd_tx.try_send(cmd);
+                            let status = dispatch_cmd(&state, cmd, headless);
+                            if status != StatusCode::NO_CONTENT {
+                                let msg = if headless {
+                                    "headless --api-only mode (no WebView session)"
+                                } else {
+                                    "command rejected"
+                                };
+                                let err = serde_json::json!({ "type": "ERROR", "status": status.as_u16(), "message": msg });
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    socket.send(Message::Text(err.to_string().into())),
+                                ).await;
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,

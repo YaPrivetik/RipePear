@@ -302,23 +302,22 @@ async fn chaos_network_failures_429_500_oversized_and_discord() {
     sc_cfg.scrobblers.lastfm.secret = "s".into();
     sc_cfg.scrobblers.lastfm.session_key = Some("sk".into());
     sc_cfg.scrobblers.lastfm.api_root = format!("{base}/lastfm-err200");
-    scrob.send_scrobble(&song, &sc_cfg).await;
+    let (_, msg1) = scrob.send_scrobble(&song, &sc_cfg).await.unwrap();
+    assert!(msg1.contains("Invalid session key") || msg1.contains("error 9"), "unexpected msg1: {msg1}");
 
     sc_cfg.scrobblers.lastfm.api_root = format!("{base}/lastfm-500-then-ok");
-    scrob.send_scrobble(&song, &sc_cfg).await;
+    let (ok2, _) = scrob.send_scrobble(&song, &sc_cfg).await.unwrap();
+    assert!(ok2);
     assert_eq!(lfm_hits.load(Ordering::SeqCst), 2);
 
-    // Discord malformed frame decode & missing pipe
+    // Discord malformed frame decode (avoid probing any real local Discord Desktop pipe)
     let mut bogus_frame = Vec::new();
     bogus_frame.extend_from_slice(&1u32.to_le_bytes());
     bogus_frame.extend_from_slice(&u32::MAX.to_le_bytes());
     bogus_frame.extend_from_slice(b"{}");
     assert!(decode_ipc_frame(&bogus_frame).is_none());
-
-    let mut disc = DiscordClient::new();
-    if !disc.is_connected() {
-        let _ = tokio::time::timeout(Duration::from_secs(3), disc.connect()).await;
-    }
+    let disc = DiscordClient::new();
+    assert!(!disc.is_connected());
 }
 
 #[tokio::test]
@@ -416,13 +415,27 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         h.await.unwrap();
     }
 
-    // Oversized (>64 KiB) WebSocket frame must be rejected cleanly without crashing server
+    // Oversized (>64 KiB) WebSocket frame must be rejected/closed cleanly without crashing server
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
         .await
         .unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
     let oversized = "x".repeat(80 * 1024);
-    let _ = ws.send(Message::Text(oversized.into())).await;
+    let send_res = ws.send(Message::Text(oversized.into())).await;
+    if send_res.is_ok() {
+        let reply = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        match reply {
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {}
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                assert!(
+                    txt.to_ascii_lowercase().contains("error")
+                        || txt.to_ascii_lowercase().contains("large"),
+                    "unexpected WS reply to oversized frame: {txt}"
+                );
+            }
+            other => panic!("expected WS close/error after oversized frame, got: {other:?}"),
+        }
+    }
     // Health endpoint still responds 200 OK
     let health = http.get(format!("{base}/api/v1/health")).send().await.unwrap();
     assert_eq!(health.status(), StatusCode::OK);

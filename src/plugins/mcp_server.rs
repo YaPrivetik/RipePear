@@ -4,15 +4,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 use crate::config::ConfigStore;
@@ -40,56 +40,36 @@ pub struct McpServerConfig {
     pub secret: String,
 }
 
+pub const MAX_MCP_BATCH_SIZE: usize = 16;
+pub const MAX_MCP_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_INNERTUBE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_STDIO_LINE_BYTES: usize = 256 * 1024;
+
 impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             hostname: "127.0.0.1".to_string(),
             port: DEFAULT_MCP_PORT,
-            auth_required: false,
+            auth_required: true,
             secret: String::new(),
         }
     }
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().to_ascii_lowercase();
-    trimmed == "127.0.0.1" || trimmed == "localhost" || trimmed == "::1" || trimmed == "[::1]"
+    crate::security::is_loopback_host(host)
 }
 
 /// Formats a host + port for `TcpListener::bind`, wrapping raw IPv6 literals in brackets.
 pub fn format_bind_addr(host: &str, port: u16) -> String {
-    let raw = host.trim();
-    let clean = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw);
-    if clean.is_empty() {
-        format!("127.0.0.1:{port}")
-    } else if clean.contains(':') {
-        format!("[{clean}]:{port}")
-    } else {
-        format!("{clean}:{port}")
-    }
+    crate::security::format_bind_addr(host, port)
 }
 
-/// Formats a configured bind host into a valid, connectable URL host component.
+/// Formats a configured bind host into a connectable URL host component.
 /// Maps wildcard bind addresses (`0.0.0.0`, `::`) to loopback and brackets IPv6 literals.
 pub fn format_connect_url_host(host: &str) -> String {
-    let raw = host.trim();
-    let clean = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw);
-    if clean.is_empty() || clean == "0.0.0.0" {
-        "127.0.0.1".to_string()
-    } else if clean == "::" || clean == "::1" {
-        "[::1]".to_string()
-    } else if clean.contains(':') {
-        format!("[{clean}]")
-    } else {
-        clean.to_string()
-    }
+    crate::security::format_connect_url_host(host)
 }
 
 fn json_as_u64(val: &Value) -> Option<u64> {
@@ -108,7 +88,7 @@ fn json_as_u64(val: &Value) -> Option<u64> {
 }
 
 pub fn ensure_mcp_secret(config_store: &ConfigStore) -> String {
-    let cur: McpServerConfig = config_store.get().plugin_config("mcp-server");
+    let cur: McpServerConfig = config_store.plugin_config("mcp-server");
     if !cur.secret.trim().is_empty() {
         return cur.secret;
     }
@@ -127,57 +107,34 @@ pub fn issue_mcp_token(secret: &str) -> String {
 }
 
 fn generate_random_hex_32() -> String {
-    use sha2::{Digest, Sha256};
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let mut hasher = Sha256::new();
-    for _ in 0..4 {
-        let rs = RandomState::new();
-        hasher.update(rs.build_hasher().finish().to_le_bytes());
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    let marker = 0u8;
-    hasher.update((&marker as *const u8 as usize).to_le_bytes());
-
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    crate::security::generate_random_hex(32)
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::security::constant_time_eq(a, b)
 }
 
 pub fn is_valid_video_id(raw: &str) -> bool {
-    let s = raw.trim();
-    (6..=32).contains(&s.len())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    crate::security::is_valid_video_id(raw)
 }
 
 pub fn is_valid_playlist_id(raw: &str) -> bool {
-    let s = raw.trim();
-    (2..=128).contains(&s.len())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    crate::security::is_valid_playlist_id(raw)
+}
+
+struct PendingGuard<'a> {
+    map: &'a std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    id: String,
+    active: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.id);
+        }
+    }
 }
 
 /// Async request/response hub bridging backend MCP calls to the WebView2 JS runtime.
@@ -185,7 +142,7 @@ pub fn is_valid_playlist_id(raw: &str) -> bool {
 pub struct BridgeRpcHub {
     seq: AtomicU64,
     headless: AtomicBool,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    pending: std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     cmd_tx: mpsc::Sender<PlayerControlCommand>,
 }
 
@@ -194,7 +151,7 @@ impl BridgeRpcHub {
         Arc::new(Self {
             seq: AtomicU64::new(1),
             headless: AtomicBool::new(headless),
-            pending: Mutex::new(HashMap::new()),
+            pending: std::sync::Mutex::new(HashMap::new()),
             cmd_tx,
         })
     }
@@ -215,35 +172,47 @@ impl BridgeRpcHub {
         let id = format!("rpc-{}", self.seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= 64 {
                 return Err("Too many concurrent WebView bridge requests".to_string());
             }
             guard.insert(id.clone(), tx);
         }
+        let mut pending_guard = PendingGuard {
+            map: &self.pending,
+            id: id.clone(),
+            active: true,
+        };
 
         let cmd = PlayerControlCommand::BridgeRpc {
-            request_id: id.clone(),
+            request_id: id,
             method: method.to_string(),
             params,
         };
         if let Err(e) = self.cmd_tx.try_send(cmd) {
-            self.pending.lock().await.remove(&id);
             return Err(format!("Failed to dispatch WebView bridge command: {e}"));
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("WebView bridge channel closed".to_string()),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(format!("WebView bridge RPC '{method}' timed out"))
+            Ok(Ok(res)) => {
+                pending_guard.active = false;
+                res
             }
+            Ok(Err(_)) => {
+                pending_guard.active = false;
+                Err("WebView bridge channel closed".to_string())
+            }
+            Err(_) => Err(format!("WebView bridge RPC '{method}' timed out")),
         }
     }
 
     pub async fn resolve(&self, request_id: &str, ok: bool, result: Value, error: Option<String>) {
-        if let Some(tx) = self.pending.lock().await.remove(request_id) {
+        let sender = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(tx) = sender {
             let outcome = if ok {
                 Ok(result)
             } else {
@@ -292,7 +261,7 @@ impl McpState {
     }
 }
 
-/// Rejects untrusted browser Origin headers to protect localhost MCP against DNS rebinding / CSRF.
+/// Rejects untrusted browser Origin headers (including localhost dev servers) to protect MCP against CSRF / DNS rebinding.
 fn check_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
     let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
         return Ok(());
@@ -301,21 +270,34 @@ fn check_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
         return Err(StatusCode::FORBIDDEN);
     };
     if raw.eq_ignore_ascii_case("https://music.youtube.com") {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
     }
-    if let Ok(parsed) = url::Url::parse(raw)
-        && matches!(parsed.scheme(), "http" | "https")
-        && parsed
-            .host_str()
-            .is_some_and(is_loopback_host)
+}
+
+async fn guard_host_and_origin(
+    State(state): State<Arc<McpState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let cfg: McpServerConfig = state.config_store.plugin_config("mcp-server");
+    if is_loopback_host(&cfg.hostname)
+        && let Some(host_hdr) = req.headers().get(axum::http::header::HOST)
     {
-        return Ok(());
+        let Ok(host_str) = host_hdr.to_str() else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if !crate::security::is_valid_loopback_host_header(host_str) {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
-    Err(StatusCode::FORBIDDEN)
+    check_origin(req.headers())?;
+    Ok(next.run(req).await)
 }
 
 fn check_mcp_auth(headers: &HeaderMap, state: &McpState) -> Result<(), StatusCode> {
-    let cfg: McpServerConfig = state.config_store.get().plugin_config("mcp-server");
+    let cfg: McpServerConfig = state.config_store.plugin_config("mcp-server");
     let enforce = cfg.auth_required || !is_loopback_host(&cfg.hostname);
     if !enforce {
         return Ok(());
@@ -343,12 +325,7 @@ fn check_mcp_auth(headers: &HeaderMap, state: &McpState) -> Result<(), StatusCod
 }
 
 pub fn build_router(state: McpState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .expose_headers([HeaderName::from_static("mcp-session-id")]);
-
+    let shared = Arc::new(state);
     Router::new()
         .route("/mcp/health", get(mcp_health_handler))
         .route(
@@ -357,8 +334,12 @@ pub fn build_router(state: McpState) -> Router {
                 .post(mcp_post_handler)
                 .delete(mcp_delete_handler),
         )
-        .layer(cors)
-        .with_state(Arc::new(state))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&shared),
+            guard_host_and_origin,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
+        .with_state(shared)
 }
 
 pub async fn bind_listener(
@@ -385,7 +366,7 @@ async fn mcp_health_handler(
 ) -> Result<impl IntoResponse, StatusCode> {
     check_origin(&headers)?;
     let sessions = state.sessions.lock().await.len();
-    let cfg: McpServerConfig = state.config_store.get().plugin_config("mcp-server");
+    let cfg: McpServerConfig = state.config_store.plugin_config("mcp-server");
     Ok(Json(json!({
         "status": "ok",
         "server": "ripepear",
@@ -434,7 +415,7 @@ async fn mcp_post_handler(
     check_origin(&headers)?;
     check_mcp_auth(&headers, &state)?;
 
-    if body.len() > 2 * 1024 * 1024 {
+    if body.len() > MAX_MCP_BODY_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -447,11 +428,42 @@ async fn mcp_post_handler(
         }
     };
 
+    // Validate Mcp-Session-Id when client presents one on non-initialize requests.
+    // A batch bypasses validation only when EVERY item is `initialize`.
+    let is_init = parsed
+        .get("method")
+        .and_then(|m| m.as_str())
+        .is_some_and(|m| m == "initialize")
+        || parsed.as_array().is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|m| m.get("method").and_then(|x| x.as_str()) == Some("initialize"))
+        });
+    if !is_init
+        && let Some(sid_hdr) = headers.get("mcp-session-id")
+    {
+        let Ok(sid) = sid_hdr.to_str() else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if !sid.trim().is_empty() && !state.sessions.lock().await.iter().any(|s| s == sid.trim()) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+
     let mut new_session_id: Option<String> = None;
 
     if let Some(arr) = parsed.as_array() {
         if arr.is_empty() {
             let err = jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch".into());
+            return Ok((StatusCode::OK, Json(err)).into_response());
+        }
+        if arr.len() > MAX_MCP_BATCH_SIZE {
+            let err = jsonrpc_error(
+                Value::Null,
+                -32600,
+                format!("Invalid Request: batch size exceeds limit of {MAX_MCP_BATCH_SIZE}"),
+            );
             return Ok((StatusCode::OK, Json(err)).into_response());
         }
         let mut responses = Vec::new();
@@ -666,6 +678,13 @@ fn tool_err(message: impl Into<String>) -> Value {
 }
 
 fn send_control(state: &McpState, cmd: PlayerControlCommand) -> Result<(), String> {
+    if state.bridge_rpc.is_headless()
+        && !matches!(cmd, PlayerControlCommand::PluginConfigChanged(_))
+    {
+        return Err(
+            "RipePear is running in headless --api-only mode (no WebView session)".to_string(),
+        );
+    }
     state
         .cmd_tx
         .try_send(cmd)
@@ -1372,22 +1391,27 @@ async fn execute_tool(name: &str, args: &Value, state: &Arc<McpState>) -> Value 
             let Some(desc) = registry::find_plugin(pid) else {
                 return tool_err(format!("Unknown plugin_id: '{pid}'"));
             };
-            if pid == "mcp-server" {
-                return tool_err("Cannot toggle 'mcp-server' over MCP itself");
+            if matches!(pid, "mcp-server" | "api-server" | "downloader" | "auth-proxy-adapter") {
+                return tool_err(format!("Cannot toggle sensitive plugin '{pid}' over MCP"));
             }
             let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
                 return tool_err("Missing boolean 'enabled' parameter");
             };
             let store = state.config_store.clone();
             let pid_owned = pid.to_string();
-            let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = tokio::task::spawn_blocking(move || {
                 store.update(|c| c.set_plugin_enabled(&pid_owned, enabled));
             })
-            .await;
-            let _ = send_control(
+            .await
+            {
+                return tool_err(format!("Failed to persist plugin toggle: {e}"));
+            }
+            if let Err(e) = send_control(
                 state,
                 PlayerControlCommand::PluginConfigChanged(desc.id.to_string()),
-            );
+            ) {
+                return tool_err(format!("Saved plugin toggle, but failed to notify runtime: {e}"));
+            }
             tool_ok(json!({
                 "ok": true,
                 "pluginId": desc.id,
@@ -1840,7 +1864,7 @@ async fn post_innertube(
         base_url.trim_end_matches('/'),
         endpoint.trim_start_matches('/')
     );
-    let resp = http
+    let mut resp = http
         .post(&url)
         .header("Origin", "https://music.youtube.com")
         .header("Referer", "https://music.youtube.com/")
@@ -1855,7 +1879,19 @@ async fn post_innertube(
     if !status.is_success() {
         return Err(format!("InnerTube HTTP {status}"));
     }
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+    if let Some(len) = resp.content_length()
+        && len > MAX_INNERTUBE_BYTES as u64
+    {
+        return Err("InnerTube response exceeded 4 MiB limit".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
+            return Err("InnerTube response exceeded 4 MiB limit".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 pub async fn innertube_search(
@@ -2390,13 +2426,63 @@ pub fn build_client_config_snippet(
     let bin = exe_path.unwrap_or("ripepear.exe");
     json!({
         "mcpServers": {
-            "pear-desktop": http_entry,
-            "pear-desktop-stdio": {
+            "ripepear": http_entry,
+            "ripepear-stdio": {
                 "command": bin,
                 "args": ["--mcp-stdio"]
             }
         }
     })
+}
+
+fn read_bounded_line<R: std::io::BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+            };
+        }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stdin line exceeded max size",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let n = avail.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            reader.consume(n);
+            // Drain the remainder of the oversized line until '\n' or EOF so the tail is not parsed as a new request.
+            loop {
+                let rest = reader.fill_buf()?;
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+                    reader.consume(nl_pos + 1);
+                    break;
+                }
+                let rlen = rest.len();
+                reader.consume(rlen);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stdin line exceeded max size",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
 }
 
 /// Runs a newline-delimited JSON-RPC 2.0 MCP stdio bridge forwarding to the live RipePear HTTP MCP server.
@@ -2405,27 +2491,41 @@ pub fn run_stdio_bridge(
     url_override: Option<&str>,
     token_override: Option<&str>,
 ) -> i32 {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
 
-    let cfg: McpServerConfig = config_store.get().plugin_config("mcp-server");
-    let host = format_connect_url_host(&cfg.hostname);
-    let endpoint = url_override
+    let explicit_url = url_override.map(str::trim).filter(|s| !s.is_empty());
+    let env_token = std::env::var("RIPEPEAR_MCP_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let explicit_token = token_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("http://{host}:{}/mcp", cfg.port));
+        .or(env_token);
 
-    let token = token_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            if (cfg.auth_required || !is_loopback_host(&cfg.hostname)) && !cfg.secret.trim().is_empty() {
+    let resolve_endpoint_and_token = || -> (String, Option<String>) {
+        let cfg: McpServerConfig = config_store.plugin_config("mcp-server");
+        let host = format_connect_url_host(&cfg.hostname);
+        let endpoint = explicit_url
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("http://{host}:{}/mcp", cfg.port));
+        let endpoint_is_loopback = url::Url::parse(&endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        // Never leak the auto-loaded config.json token to a non-loopback --mcp-url override.
+        let token = explicit_token.clone().or_else(|| {
+            if endpoint_is_loopback && !cfg.secret.trim().is_empty() {
                 Some(issue_mcp_token(&cfg.secret))
             } else {
                 None
             }
         });
+        (endpoint, token)
+    };
+
+    let (mut endpoint, mut token) = resolve_endpoint_and_token();
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2437,19 +2537,34 @@ pub fn run_stdio_bridge(
             return 1;
         }
     };
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(20))
         .build()
-        .unwrap_or_default();
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("pear-mcp-stdio: failed to build HTTP client: {e}");
+            return 1;
+        }
+    };
 
     let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut session_id: Option<String> = None;
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => {
+                let err = jsonrpc_error(Value::Null, -32600, format!("Invalid stdin message: {e}"));
+                let _ = writeln!(out, "{err}");
+                let _ = out.flush();
+                continue;
+            }
         };
         let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
@@ -2479,7 +2594,7 @@ pub fn run_stdio_bridge(
                 req = req.header("Mcp-Session-Id", sid);
             }
             match req.send().await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     if let Some(sid) = resp
                         .headers()
                         .get("mcp-session-id")
@@ -2488,10 +2603,44 @@ pub fn run_stdio_bridge(
                         session_id = Some(sid.to_string());
                     }
                     let status = resp.status();
+                    if status == StatusCode::UNAUTHORIZED {
+                        let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
+                        let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
+                        let endpoint_is_loopback = url::Url::parse(&endpoint)
+                            .ok()
+                            .and_then(|u| u.host_str().map(is_loopback_host))
+                            .unwrap_or(false);
+                        if explicit_token.is_none()
+                            && endpoint_is_loopback
+                            && !fresh_cfg.secret.trim().is_empty()
+                        {
+                            token = Some(issue_mcp_token(&fresh_cfg.secret));
+                        }
+                    }
                     if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
                         return None;
                     }
-                    let text = resp.text().await.unwrap_or_default();
+                    let mut buf = Vec::new();
+                    let mut truncated = false;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if buf.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
+                            truncated = true;
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if truncated {
+                        if is_notification {
+                            return None;
+                        }
+                        let err = jsonrpc_error(
+                            req_id.unwrap_or(Value::Null),
+                            -32000,
+                            format!("RipePear MCP response exceeded {MAX_INNERTUBE_BYTES} bytes limit"),
+                        );
+                        return Some(err.to_string());
+                    }
+                    let text = String::from_utf8_lossy(&buf).into_owned();
                     if !status.is_success() {
                         if is_notification {
                             return None;
@@ -2510,6 +2659,12 @@ pub fn run_stdio_bridge(
                     }
                 }
                 Err(e) => {
+                    let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
+                    let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
+                    if explicit_url.is_none() {
+                        let host = format_connect_url_host(&fresh_cfg.hostname);
+                        endpoint = format!("http://{host}:{}/mcp", fresh_cfg.port);
+                    }
                     if is_notification {
                         return None;
                     }
@@ -2692,7 +2847,7 @@ mod tests {
         };
         let snippet = build_client_config_snippet(&cfg, Some("tok123"), None);
         assert_eq!(
-            snippet["mcpServers"]["pear-desktop"]["url"],
+            snippet["mcpServers"]["ripepear"]["url"],
             "http://127.0.0.1:26539/mcp"
         );
         let cfg6 = McpServerConfig {
@@ -2701,7 +2856,7 @@ mod tests {
         };
         let snippet6 = build_client_config_snippet(&cfg6, None, None);
         assert_eq!(
-            snippet6["mcpServers"]["pear-desktop"]["url"],
+            snippet6["mcpServers"]["ripepear"]["url"],
             "http://[::1]:26539/mcp"
         );
     }

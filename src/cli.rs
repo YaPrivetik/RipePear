@@ -120,7 +120,7 @@ impl CliArgs {
             "  --api-only                Run headless backend/API server without GUI window\n",
             "  --mcp-stdio               Run MCP JSON-RPC stdio bridge to a running RipePear instance\n",
             "  --mcp-url <URL>           Override MCP HTTP endpoint URL for --mcp-stdio\n",
-            "  --mcp-token <TOKEN>       Override MCP Bearer token for --mcp-stdio\n",
+            "  --mcp-token <TOKEN>       Override MCP Bearer token (prefer RIPEPEAR_MCP_TOKEN env var)\n",
             "  -v, --version             Print version\n",
             "  -h, --help                Print help\n"
         )

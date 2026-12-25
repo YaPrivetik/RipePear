@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, SharedPlayerState, mpsc::Receiver<PlayerControlCommand>, TempDir) {
+async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, SharedPlayerState, ConfigStore, mpsc::Receiver<PlayerControlCommand>, TempDir) {
     let tmp = TempDir::new().unwrap();
     let config_store = ConfigStore::load_from_dir(tmp.path());
     let api_cfg = ApiServerConfig {
@@ -29,7 +29,7 @@ async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, S
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let state = ApiState {
         player: player.clone(),
-        config_store,
+        config_store: config_store.clone(),
         cmd_tx,
     };
 
@@ -38,12 +38,12 @@ async fn spawn_test_api(auth_strategy: AuthStrategy) -> (std::net::SocketAddr, S
         let _ = api_server::serve_with_listener(listener, state).await;
     });
 
-    (addr, player, cmd_rx, tmp)
+    (addr, player, config_store, cmd_rx, tmp)
 }
 
 #[tokio::test]
 async fn api_server_rest_and_websocket_end_to_end() {
-    let (addr, player, mut cmd_rx, _tmp) = spawn_test_api(AuthStrategy::None).await;
+    let (addr, player, _store, mut cmd_rx, _tmp) = spawn_test_api(AuthStrategy::None).await;
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 
@@ -188,21 +188,23 @@ async fn api_server_rest_and_websocket_end_to_end() {
 
 #[tokio::test]
 async fn api_server_auth_at_first_enforces_bearer_token() {
-    let (addr, _player, _cmd_rx, _tmp) = spawn_test_api(AuthStrategy::AuthAtFirst).await;
+    let (addr, _player, config_store, _cmd_rx, _tmp) = spawn_test_api(AuthStrategy::AuthAtFirst).await;
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 
     let unauth = client.get(format!("{base}/api/v1/plugins")).send().await.unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    let auth_resp = client
+    // Zero-interaction POST /auth/{id} must fail without a pre-issued bearer token under AuthAtFirst
+    let unauth_reg = client
         .post(format!("{base}/auth/my-remote"))
         .send()
         .await
         .unwrap();
-    assert_eq!(auth_resp.status(), StatusCode::OK);
-    let auth_json: serde_json::Value = auth_resp.json().await.unwrap();
-    let token = auth_json["accessToken"].as_str().unwrap().to_string();
+    assert_eq!(unauth_reg.status(), StatusCode::UNAUTHORIZED);
+
+    // Register initial trusted client via local UI helper
+    let token = api_server::register_client_and_issue_token(&config_store, "my-remote").unwrap();
     assert_eq!(token.len(), 64);
 
     let bad = client
@@ -226,16 +228,18 @@ async fn api_server_auth_at_first_enforces_bearer_token() {
     // Browser cross-origin requests to /auth/{id} must be rejected
     let cross_origin_auth = client
         .post(format!("{base}/auth/evil-site"))
+        .bearer_auth(&token)
         .header("Origin", "https://evil.example")
         .send()
         .await
         .unwrap();
     assert_eq!(cross_origin_auth.status(), StatusCode::FORBIDDEN);
 
-    // Client registration cap (64 clients max)
+    // Client registration cap (64 clients max) with valid bearer auth
     for i in 1..64 {
         let resp = client
             .post(format!("{base}/auth/client-{i}"))
+            .bearer_auth(&token)
             .send()
             .await
             .unwrap();
@@ -243,6 +247,7 @@ async fn api_server_auth_at_first_enforces_bearer_token() {
     }
     let overflow = client
         .post(format!("{base}/auth/client-overflow"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap();
@@ -251,7 +256,7 @@ async fn api_server_auth_at_first_enforces_bearer_token() {
 
 #[tokio::test]
 async fn api_server_websocket_filters_internal_commands_and_checks_origin_when_unauthenticated() {
-    let (addr, _player, mut cmd_rx, _tmp) = spawn_test_api(AuthStrategy::None).await;
+    let (addr, _player, _store, mut cmd_rx, _tmp) = spawn_test_api(AuthStrategy::None).await;
 
     // WebSocket from a third-party browser origin is rejected when AuthStrategy::None
     let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()

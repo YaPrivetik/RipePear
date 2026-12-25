@@ -80,31 +80,13 @@ fn config_hash(config_dir: &Path) -> String {
 }
 
 fn generate_instance_token() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    let mut hasher = Sha256::new();
-    for _ in 0..2 {
-        hasher.update(RandomState::new().build_hasher().finish().to_le_bytes());
-    }
-    hasher.update(std::process::id().to_le_bytes());
-    let digest = hasher.finalize();
-    let mut s = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+    crate::security::generate_random_hex(16)
 }
 
 fn write_port_file_atomic(port_file: &Path, port: u16, pid: u32, token: &str) {
-    if let Some(parent) = port_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = port_file.with_extension(format!("port.{pid}.tmp"));
     let content = format!("{port}\n{pid}\n{token}");
-    if fs::write(&tmp, content).is_ok() && fs::rename(&tmp, port_file).is_err() {
-        let _ = fs::remove_file(&tmp);
+    if let Err(e) = crate::security::write_bytes_atomic(port_file, content.as_bytes(), "instance") {
+        warn!("Failed to write single-instance port file {:?}: {}", port_file, e);
     }
 }
 
@@ -172,40 +154,52 @@ where
         listen_addr = Some(addr);
         let stop_flag = Arc::clone(&stop);
         let expected_token = token;
+        let _ = listener.set_nonblocking(true);
         listener_thread = Some(std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = Vec::new();
+                        if (&mut s).take(16 * 1024).read_to_end(&mut buf).is_err() {
+                            continue;
+                        }
+                        let Ok(text) = String::from_utf8(buf) else {
+                            warn!("Ignored non-UTF-8 single-instance wake payload");
+                            continue;
+                        };
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Some((tok, rest)) = trimmed.split_once('\n') else {
+                            warn!("Rejected single-instance wake without auth token");
+                            continue;
+                        };
+                        if !crate::security::constant_time_eq(tok.trim(), &expected_token) {
+                            warn!("Rejected single-instance wake with invalid token");
+                            continue;
+                        }
+                        let payload = rest.trim();
+                        let url_opt = if payload.is_empty() || payload == "FOCUS" {
+                            None
+                        } else {
+                            Some(payload.to_string())
+                        };
+                        on_incoming(url_opt);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        debug!("Single-instance listener accept error: {}", e);
+                        break;
+                    }
                 }
-                let mut s = stream;
-                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut buf = Vec::new();
-                if (&mut s).take(16 * 1024).read_to_end(&mut buf).is_err() {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(buf) else {
-                    warn!("Ignored non-UTF-8 single-instance wake payload");
-                    continue;
-                };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Some((tok, rest)) = trimmed.split_once('\n') else {
-                    warn!("Rejected single-instance wake without auth token");
-                    continue;
-                };
-                if tok.trim() != expected_token {
-                    warn!("Rejected single-instance wake with invalid token");
-                    continue;
-                }
-                let payload = rest.trim();
-                let url_opt = if payload.is_empty() || payload == "FOCUS" {
-                    None
-                } else {
-                    Some(payload.to_string())
-                };
-                on_incoming(url_opt);
             }
         }));
     } else {

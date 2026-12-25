@@ -93,7 +93,12 @@ pub async fn push_tuna_obs(
     is_playing: bool,
     elapsed: f64,
 ) -> bool {
-    let url = format!("http://{}:{}/", cfg.host, cfg.port);
+    if !crate::security::is_loopback_host(&cfg.host) {
+        debug!("Blocked non-loopback Tuna OBS host: {}", cfg.host);
+        return false;
+    }
+    let host = crate::security::format_connect_url_host(&cfg.host);
+    let url = format!("http://{host}:{}/", cfg.port);
     let payload = build_tuna_payload(song, is_playing, elapsed);
     match http
         .post(&url)
@@ -120,6 +125,10 @@ pub async fn push_lumiastream(
     song: &SongInfo,
     is_playing: bool,
 ) -> bool {
+    if !crate::security::is_loopback_http_url(&cfg.endpoint) {
+        debug!("Blocked non-loopback Lumia Stream endpoint: {}", cfg.endpoint);
+        return false;
+    }
     let url = cfg.endpoint.trim_end_matches('/');
     let payload = build_lumiastream_payload(song, is_playing);
     match http

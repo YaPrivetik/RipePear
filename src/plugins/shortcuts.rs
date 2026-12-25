@@ -28,7 +28,6 @@ pub struct ShortcutError {
 #[serde(rename_all = "camelCase", default)]
 pub struct ShortcutsConfig {
     pub enabled: bool,
-    pub override_media_keys: bool,
     pub global: ShortcutMapping,
     pub local: ShortcutMapping,
 }
@@ -37,7 +36,6 @@ impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            override_media_keys: false,
             global: ShortcutMapping::default(),
             local: ShortcutMapping::default(),
         }
@@ -134,7 +132,7 @@ fn parse_key_code(token: &str) -> Option<Code> {
     Some(code)
 }
 
-fn finite_duration(secs: f64) -> Option<std::time::Duration> {
+pub(crate) fn finite_duration(secs: f64) -> Option<std::time::Duration> {
     if secs.is_finite() && secs >= 0.0 {
         std::time::Duration::try_from_secs_f64(secs).ok()
     } else {
@@ -340,6 +338,12 @@ impl OsMediaControls {
     }
 }
 
+impl Drop for OsMediaControls {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +368,6 @@ mod tests {
         };
         let cfg = ShortcutsConfig {
             enabled: true,
-            override_media_keys: false,
             global: ShortcutMapping {
                 previous: "Ctrl+NotAKey".to_string(),
                 play_pause: String::new(),

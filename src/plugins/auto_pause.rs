@@ -146,7 +146,7 @@ pub fn is_any_microphone_active() -> bool {
         }
         let mut active = false;
         let mut idx: u32 = 0;
-        let mut name_buf = [0u16; 256];
+        let mut name_buf = [0u16; 512];
         loop {
             let mut name_len = name_buf.len() as u32;
             let enum_res = unsafe {
@@ -162,10 +162,15 @@ pub fn is_any_microphone_active() -> bool {
                 )
             };
             if enum_res.is_err() {
+                if enum_res == windows::Win32::Foundation::ERROR_MORE_DATA {
+                    idx += 1;
+                    continue;
+                }
                 break;
             }
             idx += 1;
-            let subname = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let safe_len = (name_len as usize).min(name_buf.len());
+            let subname = String::from_utf16_lossy(&name_buf[..safe_len]);
             if subname == "NonPackaged" && depth == 0 {
                 let nested = format!(r"{parent_path}\{subname}");
                 if check_subkeys(&nested, 1) {
@@ -257,9 +262,9 @@ pub fn start_windows_session_monitor(
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PBT_APMSUSPEND, PostQuitMessage,
-        RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        GetMessageW, GetWindowLongPtrW, MSG, PBT_APMSUSPEND, PostQuitMessage,
+        RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
+        WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
         WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::PCWSTR;
@@ -306,6 +311,8 @@ pub fn start_windows_session_monitor(
             }
             WM_DESTROY => {
                 unsafe {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     PostQuitMessage(0);
                 }
                 LRESULT(0)
@@ -330,17 +337,18 @@ pub fn start_windows_session_monitor(
             unsafe {
                 RegisterClassW(&wc);
             }
+            // Hidden top-level window (not HWND_MESSAGE) so WM_POWERBROADCAST is delivered.
             let hwnd = match unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     PCWSTR(class_name.as_ptr()),
                     PCWSTR(class_name.as_ptr()),
-                    WINDOW_STYLE(0),
+                    WS_OVERLAPPED,
                     0,
                     0,
                     0,
                     0,
-                    Some(HWND_MESSAGE),
+                    None,
                     None,
                     None,
                     None,
@@ -362,16 +370,27 @@ pub fn start_windows_session_monitor(
             let _ = ready_tx.send(hwnd.0 as usize);
 
             let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+            let last_ret;
+            loop {
+                let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
+                if ret <= 0 {
+                    last_ret = ret;
+                    break;
+                }
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
 
+            if last_ret < 0 {
+                // GetMessageW errored before WM_DESTROY ran; clean up HWND registration here.
+                unsafe {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+            }
             unsafe {
-                let _ = WTSUnRegisterSessionNotification(hwnd);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(tx_ptr));
             }
         })

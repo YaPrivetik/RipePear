@@ -489,6 +489,7 @@
   color: var(--pear-ui-muted);
   margin-top: 2px;
   line-height: 1.42;
+  overflow-wrap: anywhere;
 }
 
 .pear-card-actions {
@@ -879,6 +880,14 @@
 .pear-fui-rack .pear-eq-val {
   font-family: "Cascadia Code", Consolas, monospace;
   color: #5da8b8;
+}
+
+.pear-fui-rack .pear-btn,
+.pear-fui-rack .pear-chip,
+.pear-fui-rack .pear-meta-tag {
+  color: #e6edf3;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
 }
 
 .pear-subconfig.pear-fui-rack input[type="range"]::-webkit-slider-thumb,

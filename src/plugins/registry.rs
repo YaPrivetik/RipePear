@@ -59,7 +59,7 @@ pub fn catalog() -> &'static [PluginDescriptor] {
             description: "Blocks YouTube Music ads, tracking scripts, and player ad payloads.",
             description_ru: "Блокирует рекламу, скрипты отслеживания и рекламные вставки в YouTube Music.",
             category: PluginCategory::PrivacyPerformance,
-            runtime: PluginRuntime::Hybrid,
+            runtime: PluginRuntime::Frontend,
             default_enabled: true,
         },
         PluginDescriptor {
@@ -120,7 +120,7 @@ pub fn catalog() -> &'static [PluginDescriptor] {
             description: "Registers global hotkeys and OS media control keys (SMTC / MPRIS).",
             description_ru: "Регистрирует глобальные сочетания клавиш и системные кнопки управления медиа.",
             category: PluginCategory::CoreUi,
-            runtime: PluginRuntime::Backend,
+            runtime: PluginRuntime::Hybrid,
             default_enabled: true,
         },
         PluginDescriptor {

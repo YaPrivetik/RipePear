@@ -48,13 +48,14 @@ pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
     if let Some(raw) = proxy_raw {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
+            let (safe_label, _) = crate::security::redact_proxy_url(trimmed);
             match reqwest::Proxy::all(trimmed) {
                 Ok(proxy) => match base_builder().proxy(proxy).build() {
                     Ok(client) => return client,
                     Err(e) => {
                         tracing::warn!(
                             "Failed to build HTTP client with proxy '{}': {}; falling back to direct client",
-                            trimmed,
+                            safe_label,
                             e
                         );
                     }
@@ -62,7 +63,7 @@ pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
                 Err(e) => {
                     tracing::warn!(
                         "Invalid proxy URL '{}': {}; falling back to direct client",
-                        trimmed,
+                        safe_label,
                         e
                     );
                 }
@@ -73,11 +74,28 @@ pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
     match base_builder().build() {
         Ok(client) => client,
         Err(e) => {
-            tracing::error!("Failed to build default HTTP client: {}", e);
-            reqwest::Client::builder()
+            tracing::error!("Failed to build default HTTP client ({}); retrying with no_proxy()", e);
+            if let Ok(client) = base_builder().no_proxy().build() {
+                return client;
+            }
+            match reqwest::Client::builder()
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
-                .unwrap_or_default()
+            {
+                Ok(client) => client,
+                Err(e2) => {
+                    tracing::error!("Fallback no_proxy HTTP client build also failed: {}", e2);
+                    // Last-resort direct client with timeouts disabled to avoid aborting on system-proxy errors.
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap_or_else(|e3| {
+                            tracing::error!("Minimal HTTP client build failed: {}", e3);
+                            std::process::exit(1);
+                        })
+                }
+            }
         }
     }
 }

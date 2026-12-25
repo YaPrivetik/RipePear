@@ -193,6 +193,36 @@ impl SharedPlayerState {
         self.state.read().await.current_song.clone()
     }
 
+    pub async fn is_playing(&self) -> bool {
+        self.state.read().await.is_playing
+    }
+
+    pub async fn health_status(&self) -> (bool, bool) {
+        let guard = self.state.read().await;
+        (guard.is_playing, guard.current_song.is_some())
+    }
+
+    pub async fn playback_status(&self) -> (bool, f64) {
+        let guard = self.state.read().await;
+        (guard.is_playing, guard.elapsed_seconds)
+    }
+
+    pub async fn volume(&self) -> VolumeState {
+        self.state.read().await.volume
+    }
+
+    pub async fn repeat_mode(&self) -> RepeatMode {
+        self.state.read().await.repeat_mode
+    }
+
+    pub async fn shuffle(&self) -> bool {
+        self.state.read().await.shuffle
+    }
+
+    pub async fn like_state(&self) -> LikeState {
+        self.state.read().await.like_state
+    }
+
     pub async fn update_song(&self, mut song: SongInfo) -> bool {
         if song.title.is_empty() && song.video_id.is_empty() {
             return false;
