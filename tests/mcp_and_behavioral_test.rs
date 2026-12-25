@@ -340,7 +340,17 @@ async fn mcp_server_protocol_tools_resources_prompts_and_bridge_rpc() {
         .unwrap();
     assert_eq!(evil.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // 3. Initialize handshake + Mcp-Session-Id
+    // 2b. Even http://localhost:* browser Origin must be rejected on MCP
+    let localhost_origin = http
+        .post(&mcp_url)
+        .header("Origin", "http://localhost:3000")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(localhost_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Initialize handshake + Mcp-Session-Id (no wildcard CORS headers emitted)
     let init_resp = http
         .post(&mcp_url)
         .json(&json!({
@@ -357,14 +367,9 @@ async fn mcp_server_protocol_tools_resources_prompts_and_bridge_rpc() {
         .await
         .unwrap();
     assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
-    let exposed = init_resp
-        .headers()
-        .get("access-control-expose-headers")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     assert!(
-        exposed.to_ascii_lowercase().contains("mcp-session-id"),
-        "expected mcp-session-id in Access-Control-Expose-Headers, got: '{exposed}'"
+        init_resp.headers().get("access-control-allow-origin").is_none(),
+        "MCP must not emit Access-Control-Allow-Origin"
     );
     let session_id = init_resp
         .headers()
