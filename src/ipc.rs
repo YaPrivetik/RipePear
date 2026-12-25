@@ -40,7 +40,6 @@ pub enum FrontendMessage {
     ShuffleUpdate {
         shuffle: bool,
     },
-    RequestInitState,
     SetAppOption {
         key: String,
         value: serde_json::Value,
@@ -174,11 +173,9 @@ pub enum PlayerControlCommand {
         params: serde_json::Value,
     },
     Reload,
-    ForceReload,
     OpenSettings,
     SyncConfig,
     PluginConfigChanged(String),
-    InjectThemes,
     RunSmokeCheck,
 }
 
@@ -238,10 +235,8 @@ impl PlayerControlCommand {
             Self::OpenSettings => "openSettings()".to_string(),
             Self::RunSmokeCheck => "runSmokeCheck()".to_string(),
             Self::Reload
-            | Self::ForceReload
             | Self::SyncConfig
-            | Self::PluginConfigChanged(_)
-            | Self::InjectThemes => return None,
+            | Self::PluginConfigChanged(_) => return None,
         };
         Some(format!(
             "if (window.__PEAR_CONTROL__ && typeof window.__PEAR_CONTROL__.{method_name} === 'function') {{ window.__PEAR_CONTROL__.{call}; }}",

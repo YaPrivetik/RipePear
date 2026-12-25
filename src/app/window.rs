@@ -42,7 +42,11 @@ pub enum UserEvent {
     HotKey(GlobalHotKeyEvent),
     ExternalWake(Option<String>),
     TrySuspendIfIdle(u64),
+    SuspendCompleted { generation: u64, succeeded: bool },
     TrimTrayMemory(u64),
+    DownloadFolderPicked(Option<std::path::PathBuf>),
+    ThemeFilePicked(Option<std::path::PathBuf>),
+    HistoryExportDone(Result<Option<String>, String>),
     SmokeRunCheck,
     SmokeTimeout,
 }
@@ -59,14 +63,43 @@ enum PlayerStateUpdateMsg {
     Shuffle(bool),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum WebViewSuspendState {
+    #[default]
+    Active,
+    Suspending(u64),
+    Suspended,
+}
+
 #[derive(Default)]
 struct TrayDietState {
     is_window_hidden: bool,
     is_playing: bool,
-    is_webview_suspended: bool,
+    suspend_state: WebViewSuspendState,
     suspend_generation: u64,
     trim_generation: u64,
     last_trim_at: Option<std::time::Instant>,
+    cached_theme_paths: Vec<String>,
+    cached_themes: Vec<crate::config::ThemeCss>,
+}
+
+impl TrayDietState {
+    fn is_webview_suspended(&self) -> bool {
+        self.suspend_state == WebViewSuspendState::Suspended
+    }
+
+    fn load_themes_cached(&mut self, config_store: &ConfigStore) -> Vec<crate::config::ThemeCss> {
+        let paths = config_store.read_with(|c| c.options.themes.clone());
+        if paths != self.cached_theme_paths {
+            self.cached_themes = config_store.load_theme_css();
+            self.cached_theme_paths = paths;
+        }
+        self.cached_themes.clone()
+    }
+
+    fn invalidate_themes_cache(&mut self) {
+        self.cached_theme_paths.clear();
+    }
 }
 
 const SUSPEND_DEBOUNCE_SECS: u64 = 7;
@@ -127,6 +160,30 @@ pub fn is_ytm_url(raw_url: &str) -> bool {
     })
 }
 
+fn is_allowed_ipc_origin_fast(uri: &wry::http::Uri, allow_local_and_about: bool) -> bool {
+    if uri.scheme_str() == Some("https")
+        && uri
+            .host()
+            .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
+    {
+        return true;
+    }
+    if allow_local_and_about {
+        if uri.scheme_str() == Some("about") {
+            return true;
+        }
+        if matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri
+                .host()
+                .is_some_and(|h| h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn is_allowed_ipc_origin(uri: &str, allow_local_and_about: bool) -> bool {
     if is_ytm_url(uri) {
         return true;
@@ -313,7 +370,12 @@ fn ensure_webview2_runtime_env() {
 
 #[cfg(windows)]
 fn resume_webview_if_suspended(webview: &wry::WebView, diet: &mut TrayDietState) {
-    if !diet.is_webview_suspended {
+    if diet.suspend_state == WebViewSuspendState::Active {
+        return;
+    }
+    let was_suspended = diet.suspend_state == WebViewSuspendState::Suspended;
+    diet.suspend_state = WebViewSuspendState::Active;
+    if !was_suspended {
         return;
     }
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
@@ -327,17 +389,21 @@ fn resume_webview_if_suspended(webview: &wry::WebView, diet: &mut TrayDietState)
             }
         }
     }
-    diet.is_webview_suspended = false;
 }
 
 #[cfg(not(windows))]
 fn resume_webview_if_suspended(_webview: &wry::WebView, diet: &mut TrayDietState) {
-    diet.is_webview_suspended = false;
+    diet.suspend_state = WebViewSuspendState::Active;
 }
 
 #[cfg(windows)]
-fn try_suspend_webview(webview: &wry::WebView, diet: &mut TrayDietState) {
-    if diet.is_webview_suspended || !diet.is_window_hidden || diet.is_playing {
+fn try_suspend_webview(
+    webview: &wry::WebView,
+    diet: &mut TrayDietState,
+    generation: u64,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if diet.suspend_state != WebViewSuspendState::Active || !diet.is_window_hidden || diet.is_playing {
         return;
     }
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
@@ -348,14 +414,24 @@ fn try_suspend_webview(webview: &wry::WebView, diet: &mut TrayDietState) {
     let Ok(wv3) = webview.webview().cast::<ICoreWebView2_3>() else {
         return;
     };
-    let handler = TrySuspendCompletedHandler::create(Box::new(|hr, is_suspended| {
-        if let Err(e) = hr {
-            warn!("WebView2 TrySuspend callback error: {}", e);
-        } else if !is_suspended {
+    let p = proxy.clone();
+    let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_suspended| {
+        let succeeded = match hr {
+            Ok(()) => is_suspended,
+            Err(e) => {
+                warn!("WebView2 TrySuspend callback error: {}", e);
+                false
+            }
+        };
+        if !succeeded {
             tracing::debug!("WebView2 TrySuspend declined (is_suspended=false)");
         } else {
             tracing::debug!("WebView2 suspended in tray");
         }
+        let _ = p.send_event(UserEvent::SuspendCompleted {
+            generation,
+            succeeded,
+        });
         Ok(())
     }));
     unsafe {
@@ -364,11 +440,17 @@ fn try_suspend_webview(webview: &wry::WebView, diet: &mut TrayDietState) {
             return;
         }
     }
-    diet.is_webview_suspended = true;
+    diet.suspend_state = WebViewSuspendState::Suspending(generation);
 }
 
 #[cfg(not(windows))]
-fn try_suspend_webview(_webview: &wry::WebView, _diet: &mut TrayDietState) {}
+fn try_suspend_webview(
+    _webview: &wry::WebView,
+    _diet: &mut TrayDietState,
+    _generation: u64,
+    _proxy: &EventLoopProxy<UserEvent>,
+) {
+}
 
 #[cfg(windows)]
 fn collect_webview_pids(webview: &wry::WebView) -> Vec<u32> {
@@ -532,9 +614,77 @@ fn eval_script_resuming(
     webview: &wry::WebView,
     js: &str,
     diet: &mut TrayDietState,
-) {
+    proxy: &EventLoopProxy<UserEvent>,
+) -> bool {
     resume_webview_if_suspended(webview, diet);
-    let _ = webview.evaluate_script(js);
+    let ok = match webview.evaluate_script(js) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("WebView evaluate_script failed: {}", e);
+            false
+        }
+    };
+    if diet.is_window_hidden && !diet.is_playing {
+        schedule_suspend_if_idle(diet, proxy);
+    }
+    ok
+}
+
+fn eval_ui_script_if_awake(
+    webview: &wry::WebView,
+    js: &str,
+    diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if diet.is_window_hidden && !diet.is_playing && diet.is_webview_suspended() {
+        return;
+    }
+    let _ = eval_script_resuming(webview, js, diet, proxy);
+}
+
+fn base_window_title(cfg: &crate::config::AppConfig) -> String {
+    cfg.options
+        .custom_window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("RipePear")
+        .to_string()
+}
+
+static FILE_DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn spawn_file_dialog<F, R>(
+    window: &tao::window::Window,
+    config_store: &ConfigStore,
+    proxy: &EventLoopProxy<UserEvent>,
+    f: F,
+    map_event: fn(R) -> UserEvent,
+) -> bool
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    if FILE_DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let restore_aot = config_store.read_with(|c| c.options.always_on_top);
+    if restore_aot {
+        window.set_always_on_top(false);
+    }
+    let p = proxy.clone();
+    std::thread::Builder::new()
+        .name("pear-file-dialog".to_string())
+        .spawn(move || {
+            let res = f();
+            FILE_DIALOG_OPEN.store(false, Ordering::Release);
+            let _ = p.send_event(map_event(res));
+        })
+        .is_ok()
 }
 
 #[derive(Default)]
@@ -553,8 +703,9 @@ pub fn run(args: CliArgs) -> i32 {
         Some(dir) => ConfigStore::load_from_dir(dir),
         None => ConfigStore::load_default(),
     };
+    let allow_local_and_about = args.smoke_test;
     let cfg = config_store.get();
-    let startup_url = cfg.effective_startup_url(args.url.as_deref());
+    let startup_url = cfg.effective_startup_url_validated(args.url.as_deref(), allow_local_and_about);
 
     let wake_bridge = Arc::new(std::sync::Mutex::new(WakeBridge::default()));
     let mut instance_guard = if !args.smoke_test && !args.api_only {
@@ -624,7 +775,6 @@ pub fn run(args: CliArgs) -> i32 {
         });
     }
 
-    let allow_local_and_about = args.smoke_test || args.url.is_some();
     let plugin_mgr = PluginRuntimeManager::new(
         config_store.clone(),
         player.clone(),
@@ -738,12 +888,7 @@ pub fn run(args: CliArgs) -> i32 {
         }));
     }
 
-    let window_title = cfg
-        .options
-        .custom_window_title
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "RipePear".to_string());
+    let window_title = base_window_title(&cfg);
 
     let init_width = cfg.window_size.width.max(480);
     let init_height = cfg.window_size.height.max(360);
@@ -780,6 +925,13 @@ pub fn run(args: CliArgs) -> i32 {
         Ok(w) => w,
         Err(e) => {
             error!("Failed to build window: {}", e);
+            MenuEvent::set_event_handler(None);
+            TrayMenuEvent::set_event_handler(None);
+            TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
+            GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
+            rt.block_on(plugin_mgr.shutdown());
+            drop(_rt_guard);
+            rt.shutdown_timeout(Duration::from_secs(2));
             return 1;
         }
     };
@@ -835,7 +987,7 @@ pub fn run(args: CliArgs) -> i32 {
     let mut wv_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&startup_url)
         .with_visible(wv_visible)
-        .with_devtools(args.devtools)
+        .with_devtools(cfg!(any(debug_assertions, feature = "devtools")))
         .with_autoplay(true)
         .with_initialization_script(&init_script);
 
@@ -864,10 +1016,10 @@ pub fn run(args: CliArgs) -> i32 {
 
     #[cfg(windows)]
     {
-        use wry::{ProxyConfig, WebViewBuilderExtWindows};
+        use wry::WebViewBuilderExtWindows;
         let mut browser_args = String::from(
             "--autoplay-policy=no-user-gesture-required \
-             --disable-features=HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,MediaRouter,Translate,OptimizationHints \
+             --disable-features=HardwareMediaKeyHandling,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,MediaRouter,Translate,OptimizationHints \
              --disable-background-networking \
              --disable-component-update \
              --disable-domain-reliability \
@@ -879,26 +1031,15 @@ pub fn run(args: CliArgs) -> i32 {
         if cfg.options.disable_hardware_acceleration {
             browser_args.push_str(" --disable-gpu --disable-gpu-compositing");
         }
-        if let Some(wry_proxy) = &parsed_proxy {
-            match wry_proxy {
-                ProxyConfig::Http(ep) => {
-                    browser_args.push_str(&format!(" --proxy-server=http://{}:{}", ep.host, ep.port));
-                }
-                ProxyConfig::Socks5(ep) => {
-                    browser_args.push_str(&format!(" --proxy-server=socks5://{}:{}", ep.host, ep.port));
-                }
-            }
-        }
         wv_builder = wv_builder.with_additional_browser_args(browser_args);
     }
 
     let ipc_proxy = proxy.clone();
     wv_builder = wv_builder.with_ipc_handler(move |req| {
-        let uri_str = req.uri().to_string();
-        if is_allowed_ipc_origin(&uri_str, allow_local_and_about) {
+        if is_allowed_ipc_origin_fast(req.uri(), allow_local_and_about) {
             let _ = ipc_proxy.send_event(UserEvent::IpcRaw(req.body().clone()));
         } else {
-            warn!("Blocked IPC message from untrusted origin: {}", uri_str);
+            warn!("Blocked IPC message from untrusted origin: {}", req.uri());
         }
     });
 
@@ -932,10 +1073,26 @@ pub fn run(args: CliArgs) -> i32 {
         Ok(wv) => wv,
         Err(e) => {
             error!("Failed to build WebView2: {}", e);
+            shortcuts_bridge.unregister_all();
+            if let Some(mut mc) = media_controls.take() {
+                mc.detach();
+            }
+            drop(tray.take());
+            drop(instance_guard.take());
+            drop(menu_bar);
+            drop(window);
+            MenuEvent::set_event_handler(None);
+            TrayMenuEvent::set_event_handler(None);
+            TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
+            GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
+            rt.block_on(plugin_mgr.shutdown());
+            drop(_rt_guard);
+            rt.shutdown_timeout(Duration::from_secs(2));
             return 1;
         }
     };
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     if args.devtools {
         webview.open_devtools();
     }
@@ -959,8 +1116,11 @@ pub fn run(args: CliArgs) -> i32 {
     let mut geometry_dirty = false;
     let mut cleanup_done = false;
     let mut exit_code: i32 = 0;
+    let mut pending_restart_exe: Option<std::path::PathBuf> = None;
     let mut diet = TrayDietState {
         is_window_hidden: !wv_visible,
+        cached_theme_paths: cfg.options.themes.clone(),
+        cached_themes: themes,
         ..Default::default()
     };
     if diet.is_window_hidden && !args.smoke_test {
@@ -1003,7 +1163,7 @@ pub fn run(args: CliArgs) -> i32 {
             GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
         }
 
-        event_loop.run_return(|event, _, control_flow| {
+        event_loop.run_return(|event, elwt, control_flow| {
             *control_flow = ControlFlow::Wait;
 
             match event {
@@ -1075,6 +1235,7 @@ pub fn run(args: CliArgs) -> i32 {
                                 &proxy,
                                 &mut diet,
                                 &mut mini_player_restore,
+                                elwt,
                                 args.smoke_test,
                                 &mut smoke_triggered,
                                 api_bound_addr,
@@ -1111,6 +1272,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     push_runtime_status(
                                         &webview,
                                         &mut diet,
+                                        &proxy,
                                         serde_json::Value::Object(status_patch),
                                     );
                                 }
@@ -1132,10 +1294,32 @@ pub fn run(args: CliArgs) -> i32 {
                                 &mut media_controls,
                                 &cmd_tx,
                                 &mut diet,
+                                &proxy,
+                                &mut mini_player_restore,
+                                elwt,
                             );
                         }
+                        PlayerControlCommand::BridgeRpc {
+                            ref request_id, ..
+                        } => {
+                            if let Some(js) = cmd.to_js()
+                                && !eval_script_resuming(&webview, &js, &mut diet, &proxy)
+                            {
+                                let hub = Arc::clone(&plugin_mgr.bridge_rpc);
+                                let rid = request_id.clone();
+                                tokio::spawn(async move {
+                                    hub.resolve(
+                                        &rid,
+                                        false,
+                                        serde_json::Value::Null,
+                                        Some("WebView script evaluation failed".to_string()),
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
                         other => {
-                            handle_control_cmd(other, &window, &webview, &config_store, &mut diet);
+                            handle_control_cmd(other, &window, &webview, &config_store, &mut diet, &proxy);
                         }
                     },
 
@@ -1148,7 +1332,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__) window.__PEAR_CONTROL__.onSponsorBlockSegments({vid_js}, {seg_js});"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_script_resuming(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::LyricsLoaded(res) => {
                             let res_js =
@@ -1156,7 +1340,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__) window.__PEAR_CONTROL__.onLyricsResult({res_js});"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::DownloadProgress {
                             video_id,
@@ -1173,7 +1357,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onDownloadProgress) window.__PEAR_CONTROL__.onDownloadProgress({vid_js}, {title_js}, {percent}, {st_js});"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::DownloadFinished {
                             video_id,
@@ -1187,7 +1371,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__) {{ window.__PEAR_CONTROL__.onDownloadFinished({ok}, {msg_js}, {vid_js}); }}"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::ApiServerStatus { bound_addr, error } => {
                             api_bound_addr = bound_addr;
@@ -1198,7 +1382,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     "error": error,
                                 }
                             });
-                            push_runtime_status(&webview, &mut diet, patch);
+                            push_runtime_status(&webview, &mut diet, &proxy, patch);
                         }
                         BackendNotification::McpServerStatus { bound_addr, error } => {
                             mcp_bound_addr = bound_addr;
@@ -1209,7 +1393,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     "error": error,
                                 }
                             });
-                            push_runtime_status(&webview, &mut diet, patch);
+                            push_runtime_status(&webview, &mut diet, &proxy, patch);
                         }
                         BackendNotification::ScrobbleStatus { ok, message } => {
                             let patch = serde_json::json!({
@@ -1218,7 +1402,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     "message": message,
                                 }
                             });
-                            push_runtime_status(&webview, &mut diet, patch);
+                            push_runtime_status(&webview, &mut diet, &proxy, patch);
                         }
                         BackendNotification::HistoryData { entries, total } => {
                             let payload = serde_json::json!({
@@ -1230,7 +1414,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onHistoryData) window.__PEAR_CONTROL__.onHistoryData({p_js});"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::Toast {
                             message,
@@ -1241,7 +1425,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, {duration_ms});"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::UpdateStatus {
                             checking,
@@ -1260,9 +1444,11 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onUpdateStatus) window.__PEAR_CONTROL__.onUpdateStatus({p_js});"
                             );
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::RestartForUpdate(exe_path) => {
+                            // Spawn the updated binary only after WebView2, ports, and history flush finish.
+                            pending_restart_exe = Some(exe_path);
                             run_cleanup(
                                 &mut cleanup_done,
                                 !args.smoke_test && mini_player_restore.is_none(),
@@ -1273,7 +1459,6 @@ pub fn run(args: CliArgs) -> i32 {
                                 &mut tray,
                                 &mut instance_guard,
                             );
-                            let _ = std::process::Command::new(&exe_path).spawn();
                             *control_flow = ControlFlow::Exit;
                         }
                     },
@@ -1305,6 +1490,9 @@ pub fn run(args: CliArgs) -> i32 {
                                     &mut media_controls,
                                     &cmd_tx,
                                     &mut diet,
+                                    &proxy,
+                                    &mut mini_player_restore,
+                                    elwt,
                                 );
                             }
                         }
@@ -1322,6 +1510,7 @@ pub fn run(args: CliArgs) -> i32 {
                                         &webview,
                                         &config_store,
                                         &mut diet,
+                                        &proxy,
                                     );
                                 }
                                 TrayAction::Previous => {
@@ -1331,6 +1520,7 @@ pub fn run(args: CliArgs) -> i32 {
                                         &webview,
                                         &config_store,
                                         &mut diet,
+                                        &proxy,
                                     );
                                 }
                                 TrayAction::Next => {
@@ -1340,6 +1530,7 @@ pub fn run(args: CliArgs) -> i32 {
                                         &webview,
                                         &config_store,
                                         &mut diet,
+                                        &proxy,
                                     );
                                 }
                                 TrayAction::Like => {
@@ -1349,6 +1540,7 @@ pub fn run(args: CliArgs) -> i32 {
                                         &webview,
                                         &config_store,
                                         &mut diet,
+                                        &proxy,
                                     );
                                 }
                                 TrayAction::Dislike => {
@@ -1358,6 +1550,7 @@ pub fn run(args: CliArgs) -> i32 {
                                         &webview,
                                         &config_store,
                                         &mut diet,
+                                        &proxy,
                                     );
                                 }
                                 TrayAction::ShowHide => {
@@ -1390,6 +1583,7 @@ pub fn run(args: CliArgs) -> i32 {
                                         &webview,
                                         &config_store,
                                         &mut diet,
+                                        &proxy,
                                     );
                                 }
                                 TrayAction::Quit => {
@@ -1418,6 +1612,7 @@ pub fn run(args: CliArgs) -> i32 {
                                 &webview,
                                 &config_store,
                                 &mut diet,
+                                &proxy,
                             );
                         } else {
                             let show = !(window.is_visible() && !window.is_minimized());
@@ -1439,7 +1634,7 @@ pub fn run(args: CliArgs) -> i32 {
 
                     UserEvent::HotKey(hk_ev) => {
                         if let Some(cmd) = shortcuts_bridge.command_for_event(&hk_ev) {
-                            handle_control_cmd(cmd, &window, &webview, &config_store, &mut diet);
+                            handle_control_cmd(cmd, &window, &webview, &config_store, &mut diet, &proxy);
                         }
                     }
 
@@ -1460,6 +1655,7 @@ pub fn run(args: CliArgs) -> i32 {
                                     &webview,
                                     &config_store,
                                     &mut diet,
+                                    &proxy,
                                 );
                             }
                         }
@@ -1469,16 +1665,96 @@ pub fn run(args: CliArgs) -> i32 {
                         if generation == diet.suspend_generation
                             && diet.is_window_hidden
                             && !diet.is_playing
-                            && !diet.is_webview_suspended
+                            && diet.suspend_state == WebViewSuspendState::Active
                         {
-                            try_suspend_webview(&webview, &mut diet);
+                            try_suspend_webview(&webview, &mut diet, generation, &proxy);
+                        }
+                    }
+
+                    UserEvent::SuspendCompleted { generation, succeeded } => {
+                        if diet.suspend_state == WebViewSuspendState::Suspending(generation) {
+                            if succeeded {
+                                if !diet.is_window_hidden || diet.is_playing || generation != diet.suspend_generation {
+                                    diet.suspend_state = WebViewSuspendState::Suspended;
+                                    resume_webview_if_suspended(&webview, &mut diet);
+                                } else {
+                                    diet.suspend_state = WebViewSuspendState::Suspended;
+                                }
+                            } else {
+                                diet.suspend_state = WebViewSuspendState::Active;
+                            }
+                        } else if succeeded && (!diet.is_window_hidden || diet.is_playing) {
+                            diet.suspend_state = WebViewSuspendState::Suspended;
+                            resume_webview_if_suspended(&webview, &mut diet);
+                        }
+                    }
+
+                    UserEvent::DownloadFolderPicked(dir_opt) => {
+                        if config_store.read_with(|c| c.options.always_on_top) {
+                            window.set_always_on_top(true);
+                        }
+                        if let Some(dir) = dir_opt {
+                            let path_str = dir.to_string_lossy().into_owned();
+                            if crate::security::is_safe_local_dir_path(&path_str) {
+                                config_store.update(|c| {
+                                    c.merge_plugin_patch(
+                                        "downloader",
+                                        &serde_json::json!({ "downloadFolder": path_str }),
+                                    );
+                                });
+                                sync_frontend_config(&webview, &config_store, &mut diet, &proxy);
+                            }
+                        }
+                    }
+
+                    UserEvent::ThemeFilePicked(path_opt) => {
+                        if config_store.read_with(|c| c.options.always_on_top) {
+                            window.set_always_on_top(true);
+                        }
+                        if let Some(path) = path_opt {
+                            let p = path.to_string_lossy().into_owned();
+                            if !crate::security::is_unc_or_traversal_path(&p) {
+                                config_store.update(|c| {
+                                    if !c.options.themes.contains(&p) {
+                                        c.options.themes.push(p);
+                                    }
+                                });
+                                diet.invalidate_themes_cache();
+                                sync_frontend_config(&webview, &config_store, &mut diet, &proxy);
+                            }
+                        }
+                    }
+
+                    UserEvent::HistoryExportDone(res) => {
+                        if config_store.read_with(|c| c.options.always_on_top) {
+                            window.set_always_on_top(true);
+                        }
+                        let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
+                        match res {
+                            Ok(Some(path_str)) => {
+                                let msg = format!("{}: {path_str}", crate::i18n::tr(lang, "toast.history_exported"));
+                                let msg_js = serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".into());
+                                let js = format!(
+                                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 3000);"
+                                );
+                                eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let msg = format!("{}: {e}", crate::i18n::tr(lang, "toast.history_export_failed"));
+                                let msg_js = serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".into());
+                                let js = format!(
+                                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 3500);"
+                                );
+                                eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
+                            }
                         }
                     }
 
                     UserEvent::TrimTrayMemory(generation) => {
                         if generation == diet.trim_generation
                             && diet.is_window_hidden
-                            && !diet.is_webview_suspended
+                            && !diet.is_webview_suspended()
                         {
                             let due = diet.last_trim_at.is_none_or(|t| {
                                 t.elapsed() >= Duration::from_secs(PERIODIC_TRIM_INTERVAL_SECS)
@@ -1501,7 +1777,7 @@ pub fn run(args: CliArgs) -> i32 {
 
                     UserEvent::SmokeRunCheck => {
                         if let Some(js) = PlayerControlCommand::RunSmokeCheck.to_js() {
-                            eval_script_resuming(&webview, &js, &mut diet);
+                            eval_script_resuming(&webview, &js, &mut diet, &proxy);
                         }
                     }
 
@@ -1568,10 +1844,17 @@ pub fn run(args: CliArgs) -> i32 {
     }
 
     drop(webview);
+    drop(menu_bar);
     drop(window);
     rt.block_on(plugin_mgr.shutdown());
     drop(_rt_guard);
     rt.shutdown_timeout(Duration::from_secs(2));
+    if let Some(exe_path) = pending_restart_exe
+        && let Err(e) = std::process::Command::new(&exe_path).spawn()
+    {
+        error!("Failed to relaunch updated executable {:?}: {}", exe_path, e);
+        return 1;
+    }
     exit_code
 }
 
@@ -1591,6 +1874,7 @@ fn handle_frontend_message(
     proxy: &EventLoopProxy<UserEvent>,
     diet: &mut TrayDietState,
     mini_player_restore: &mut Option<MiniPlayerRestore>,
+    elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     smoke_test: bool,
     smoke_triggered: &mut bool,
     api_bound_addr: Option<SocketAddr>,
@@ -1604,7 +1888,7 @@ fn handle_frontend_message(
                 if is_ytm_url(&url) {
                     config_store.update(|c| c.url = url.clone());
                 }
-                sync_frontend_config(webview, config_store, diet);
+                sync_frontend_config(webview, config_store, diet, proxy);
             }
             if smoke_test && !*smoke_triggered {
                 *smoke_triggered = true;
@@ -1617,16 +1901,18 @@ fn handle_frontend_message(
         }
         FrontendMessage::UrlChanged { url } => {
             if !smoke_test && is_ytm_url(&url) {
-                config_store.update(|c| {
-                    if c.options.resume_on_start {
-                        c.url = url;
-                    }
-                });
+                let needs_update = config_store.read_with(|c| c.options.resume_on_start && c.url != url);
+                if needs_update {
+                    config_store.update(|c| {
+                        if c.options.resume_on_start {
+                            c.url = url;
+                        }
+                    });
+                }
             }
         }
-        FrontendMessage::SongInfoUpdate { mut song } => {
-            song.title = crate::song_info::cleanup_name(&song.title);
-            song.artist = crate::song_info::cleanup_name(&song.artist);
+        FrontendMessage::SongInfoUpdate { song } => {
+            let clean_title = crate::song_info::cleanup_name(&song.title);
             if let Some(is_paused) = song.is_paused {
                 diet.is_playing = !is_paused;
                 if diet.is_playing {
@@ -1639,15 +1925,13 @@ fn handle_frontend_message(
             if let Some(mc) = media_controls.as_mut() {
                 mc.update_song(&song);
             }
-            let title_base = config_store
-                .get()
-                .options
-                .custom_window_title
-                .unwrap_or_else(|| "RipePear".to_string());
-            if !song.title.is_empty() {
-                window.set_title(&format!("{} — {}", song.title, title_base));
+            let title_base = config_store.read_with(base_window_title);
+            if !clean_title.is_empty() {
+                window.set_title(&format!("{clean_title} — {title_base}"));
             }
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::Song(Box::new(song)));
+            if state_tx.try_send(PlayerStateUpdateMsg::Song(Box::new(song))).is_err() {
+                warn!("Dropped Song state update (channel full/closed)");
+            }
         }
         FrontendMessage::TimeUpdate { elapsed } => {
             let _ = state_tx.try_send(PlayerStateUpdateMsg::Position(elapsed));
@@ -1666,28 +1950,40 @@ fn handle_frontend_message(
             if let Some(mc) = media_controls.as_mut() {
                 mc.update_playback(is_playing, elapsed.unwrap_or(0.0));
             }
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::Playback {
-                is_playing,
-                elapsed,
-            });
+            if state_tx
+                .try_send(PlayerStateUpdateMsg::Playback {
+                    is_playing,
+                    elapsed,
+                })
+                .is_err()
+            {
+                warn!("Dropped Playback state update (channel full/closed)");
+            }
         }
         FrontendMessage::VolumeUpdate { volume } => {
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::Volume(volume));
+            if state_tx.try_send(PlayerStateUpdateMsg::Volume(volume)).is_err() {
+                warn!("Dropped Volume state update (channel full/closed)");
+            }
         }
         FrontendMessage::QueueUpdate { items } => {
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::Queue(items));
+            if state_tx.try_send(PlayerStateUpdateMsg::Queue(items)).is_err() {
+                warn!("Dropped Queue state update (channel full/closed)");
+            }
         }
         FrontendMessage::LikeStateUpdate { state } => {
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::LikeState(state));
+            if state_tx.try_send(PlayerStateUpdateMsg::LikeState(state)).is_err() {
+                warn!("Dropped LikeState state update (channel full/closed)");
+            }
         }
         FrontendMessage::RepeatModeUpdate { mode } => {
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::Repeat(mode));
+            if state_tx.try_send(PlayerStateUpdateMsg::Repeat(mode)).is_err() {
+                warn!("Dropped RepeatMode state update (channel full/closed)");
+            }
         }
         FrontendMessage::ShuffleUpdate { shuffle } => {
-            let _ = state_tx.try_send(PlayerStateUpdateMsg::Shuffle(shuffle));
-        }
-        FrontendMessage::RequestInitState => {
-            sync_frontend_config(webview, config_store, diet);
+            if state_tx.try_send(PlayerStateUpdateMsg::Shuffle(shuffle)).is_err() {
+                warn!("Dropped Shuffle state update (channel full/closed)");
+            }
         }
         FrontendMessage::SetAppOption { key, value } => {
             if config_store.set_option_value(&key, &value) {
@@ -1699,6 +1995,7 @@ fn handle_frontend_message(
                     menu_bar,
                     tray,
                     diet,
+                    proxy,
                 );
             }
         }
@@ -1719,6 +2016,9 @@ fn handle_frontend_message(
                 media_controls,
                 cmd_tx,
                 diet,
+                proxy,
+                mini_player_restore,
+                elwt,
             );
         }
         FrontendMessage::UpdatePluginConfig { plugin_id, patch } => {
@@ -1726,7 +2026,11 @@ fn handle_frontend_message(
                 warn!("Rejected UpdatePluginConfig for unknown plugin_id: {}", plugin_id);
                 return;
             }
-            config_store.update(|c| c.merge_plugin_patch(&plugin_id, &patch));
+            let Some(safe_patch) = sanitize_plugin_config_patch(&plugin_id, &patch, config_store) else {
+                warn!("Rejected unsafe UpdatePluginConfig patch for plugin_id: {}", plugin_id);
+                return;
+            };
+            config_store.update(|c| c.merge_plugin_patch(&plugin_id, &safe_patch));
             on_plugin_config_changed(
                 &plugin_id,
                 window,
@@ -1738,14 +2042,35 @@ fn handle_frontend_message(
                 media_controls,
                 cmd_tx,
                 diet,
+                proxy,
+                mini_player_restore,
+                elwt,
             );
         }
         FrontendMessage::AddThemeFile => {
-            pick_and_add_theme(webview, config_store, diet);
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
+            if !spawn_file_dialog(
+                window,
+                config_store,
+                proxy,
+                || {
+                    rfd::FileDialog::new()
+                        .add_filter("CSS Theme", &["css"])
+                        .pick_file()
+                },
+                UserEvent::ThemeFilePicked,
+            ) {
+                let msg_js = serde_json::json!(crate::i18n::tr(lang, "toast.dialog_busy"));
+                let js = format!(
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2400);"
+                );
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
+            }
         }
         FrontendMessage::RemoveThemeFile { path } => {
             config_store.update(|c| c.options.themes.retain(|t| t != &path));
-            sync_frontend_config(webview, config_store, diet);
+            diet.invalidate_themes_cache();
+            sync_frontend_config(webview, config_store, diet, proxy);
         }
         FrontendMessage::SetBuiltinTheme { id } => {
             let valid_id = id.and_then(|raw| {
@@ -1762,7 +2087,8 @@ fn handle_frontend_message(
                     c.options.themes.insert(0, format!("builtin:{tid}"));
                 }
             });
-            sync_frontend_config(webview, config_store, diet);
+            diet.invalidate_themes_cache();
+            sync_frontend_config(webview, config_store, diet, proxy);
         }
         FrontendMessage::OpenExternal { url } => {
             if is_safe_external_url(&url) {
@@ -1802,15 +2128,19 @@ fn handle_frontend_message(
             });
         }
         FrontendMessage::PickDownloadFolder => {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                let path_str = dir.to_string_lossy().into_owned();
-                config_store.update(|c| {
-                    c.merge_plugin_patch(
-                        "downloader",
-                        &serde_json::json!({ "downloadFolder": path_str }),
-                    );
-                });
-                sync_frontend_config(webview, config_store, diet);
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
+            if !spawn_file_dialog(
+                window,
+                config_store,
+                proxy,
+                || rfd::FileDialog::new().pick_folder(),
+                UserEvent::DownloadFolderPicked,
+            ) {
+                let msg_js = serde_json::json!(crate::i18n::tr(lang, "toast.dialog_busy"));
+                let js = format!(
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2400);"
+                );
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
             }
         }
         FrontendMessage::CancelDownload { video_id } => {
@@ -1835,32 +2165,26 @@ fn handle_frontend_message(
             });
         }
         FrontendMessage::CopyApiToken { client_id } => {
-            let secret = crate::plugins::api_server::ensure_secret(config_store);
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
             let cid = client_id
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "pear-ui-client".to_string());
-            config_store.update(|cfg| {
-                let mut api_cfg: crate::plugins::api_server::ApiServerConfig =
-                    cfg.plugin_config("api-server");
-                if !api_cfg.authorized_clients.contains(&cid)
-                    && api_cfg.authorized_clients.len()
-                        < crate::plugins::api_server::MAX_AUTHORIZED_CLIENTS
-                {
-                    api_cfg.authorized_clients.push(cid.clone());
-                    cfg.set_plugin_config("api-server", &api_cfg);
+            let msg_js = match crate::plugins::api_server::register_client_and_issue_token(config_store, &cid) {
+                Ok(token) => match copy_to_clipboard(window, &token) {
+                    Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.api_token_copied")),
+                    Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
+                },
+                Err(axum::http::StatusCode::TOO_MANY_REQUESTS) => {
+                    serde_json::json!(crate::i18n::tr(lang, "toast.api_client_limit"))
                 }
-            });
-            let token = crate::plugins::api_server::issue_token(&secret, &cid);
-            let msg_js = match copy_to_clipboard(&token) {
-                Ok(()) => serde_json::json!("Bearer token copied to clipboard"),
-                Err(e) => serde_json::json!(format!("Clipboard error: {e}")),
+                Err(e) => serde_json::json!(format!("API token error: {e}")),
             };
-            sync_frontend_config(webview, config_store, diet);
+            sync_frontend_config(webview, config_store, diet, proxy);
             let js = format!(
-                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2600);"
+                "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2800);"
             );
-            eval_script_resuming(webview, &js, diet);
+            let _ = eval_script_resuming(webview, &js, diet, proxy);
         }
         FrontendMessage::RevokeApiClient { client_id } => {
             config_store.update(|cfg| {
@@ -1869,7 +2193,7 @@ fn handle_frontend_message(
                 api_cfg.authorized_clients.retain(|c| c != &client_id);
                 cfg.set_plugin_config("api-server", &api_cfg);
             });
-            sync_frontend_config(webview, config_store, diet);
+            sync_frontend_config(webview, config_store, diet, proxy);
         }
         FrontendMessage::ClearApiClients => {
             config_store.update(|cfg| {
@@ -1878,25 +2202,27 @@ fn handle_frontend_message(
                 api_cfg.authorized_clients.clear();
                 cfg.set_plugin_config("api-server", &api_cfg);
             });
-            sync_frontend_config(webview, config_store, diet);
+            sync_frontend_config(webview, config_store, diet, proxy);
         }
         FrontendMessage::CopyMcpToken => {
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
             let secret = crate::plugins::mcp_server::ensure_mcp_secret(config_store);
             let token = crate::plugins::mcp_server::issue_mcp_token(&secret);
-            let msg_js = match copy_to_clipboard(&token) {
-                Ok(()) => serde_json::json!("MCP Bearer token copied to clipboard"),
-                Err(e) => serde_json::json!(format!("Clipboard error: {e}")),
+            let msg_js = match copy_to_clipboard(window, &token) {
+                Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.mcp_token_copied")),
+                Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
             };
-            sync_frontend_config(webview, config_store, diet);
+            sync_frontend_config(webview, config_store, diet, proxy);
             let js = format!(
                 "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2600);"
             );
-            eval_script_resuming(webview, &js, diet);
+            let _ = eval_script_resuming(webview, &js, diet, proxy);
         }
         FrontendMessage::CopyMcpConfig => {
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
             let secret = crate::plugins::mcp_server::ensure_mcp_secret(config_store);
             let mcp_cfg: crate::plugins::mcp_server::McpServerConfig =
-                config_store.get().plugin_config("mcp-server");
+                config_store.plugin_config("mcp-server");
             let needs_auth = mcp_cfg.auth_required
                 || !crate::plugins::mcp_server::is_loopback_host(&mcp_cfg.hostname);
             let tok_opt = if needs_auth {
@@ -1913,15 +2239,15 @@ fn handle_frontend_message(
                 exe_str.as_deref(),
             );
             let pretty = serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".into());
-            let msg_js = match copy_to_clipboard(&pretty) {
-                Ok(()) => serde_json::json!("MCP client config JSON copied to clipboard"),
-                Err(e) => serde_json::json!(format!("Clipboard error: {e}")),
+            let msg_js = match copy_to_clipboard(window, &pretty) {
+                Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.mcp_config_copied")),
+                Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
             };
-            sync_frontend_config(webview, config_store, diet);
+            sync_frontend_config(webview, config_store, diet, proxy);
             let js = format!(
                 "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2800);"
             );
-            eval_script_resuming(webview, &js, diet);
+            let _ = eval_script_resuming(webview, &js, diet, proxy);
         }
         FrontendMessage::BridgeRpcResponse {
             request_id,
@@ -1936,7 +2262,7 @@ fn handle_frontend_message(
         }
         FrontendMessage::CopyText { text } => {
             let safe: String = text.chars().take(65_536).collect();
-            let _ = copy_to_clipboard(&safe);
+            let _ = copy_to_clipboard(window, &safe);
         }
         FrontendMessage::SetMiniPlayer { enabled } => {
             apply_mini_player_mode(
@@ -1946,7 +2272,9 @@ fn handle_frontend_message(
                 config_store,
                 menu_bar,
                 diet,
+                proxy,
                 mini_player_restore,
+                elwt,
             );
         }
         FrontendMessage::SetPipMode { enabled } => {
@@ -1957,7 +2285,9 @@ fn handle_frontend_message(
                 config_store,
                 menu_bar,
                 diet,
+                proxy,
                 mini_player_restore,
+                elwt,
             );
         }
         FrontendMessage::DragWindow => {
@@ -1977,40 +2307,41 @@ fn handle_frontend_message(
         FrontendMessage::ExportHistory { format } => {
             let mgr = Arc::clone(plugin_mgr);
             let p = proxy.clone();
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
+            if FILE_DIALOG_OPEN
+                .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+                .is_err()
+            {
+                let msg_js = serde_json::json!(crate::i18n::tr(lang, "toast.dialog_busy"));
+                let js = format!(
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2400);"
+                );
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
+                return;
+            }
+            if config_store.read_with(|c| c.options.always_on_top) {
+                window.set_always_on_top(false);
+            }
             tokio::spawn(async move {
                 let (ext, content) = mgr.export_history_content(&format).await;
                 let default_name = format!("ripepear-history.{ext}");
-                let saved = tokio::task::spawn_blocking(move || {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name(&default_name)
-                        .add_filter(ext.to_ascii_uppercase(), &[ext])
-                        .save_file()
-                    {
-                        std::fs::write(&path, content)
-                            .map(|_| Some(path.display().to_string()))
-                            .map_err(|e| format!("Failed to save export: {e}"))
-                    } else {
-                        Ok(None)
-                    }
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Export task failed: {e}")));
-                match saved {
-                    Ok(Some(path_str)) => {
-                        let _ = mgr.notify_tx.try_send(BackendNotification::Toast {
-                            message: format!("Exported history: {path_str}"),
-                            duration_ms: 3000,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = mgr.notify_tx.try_send(BackendNotification::Toast {
-                            message: e,
-                            duration_ms: 3500,
-                        });
-                    }
-                }
-                let _ = p;
+                let _ = std::thread::Builder::new()
+                    .name("pear-export-dialog".to_string())
+                    .spawn(move || {
+                        let res = if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(&default_name)
+                            .add_filter(ext.to_ascii_uppercase(), &[ext])
+                            .save_file()
+                        {
+                            std::fs::write(&path, content)
+                                .map(|_| Some(path.display().to_string()))
+                                .map_err(|e| format!("Failed to save export: {e}"))
+                        } else {
+                            Ok(None)
+                        };
+                        FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+                        let _ = p.send_event(UserEvent::HistoryExportDone(res));
+                    });
             });
         }
         FrontendMessage::ClearHistory => {
@@ -2025,10 +2356,11 @@ fn handle_frontend_message(
                 mgr.check_for_updates(true).await;
             });
         }
-        FrontendMessage::InstallUpdate { download_url } => {
+        FrontendMessage::InstallUpdate { .. } => {
+            // Never trust an IPC-supplied download URL; install only the backend-cached verified release.
             let mgr = Arc::clone(plugin_mgr);
             tokio::spawn(async move {
-                mgr.install_update(download_url).await;
+                mgr.install_cached_update().await;
             });
         }
         FrontendMessage::SmokeTestReport { passed, details } => {
@@ -2052,6 +2384,98 @@ fn handle_frontend_message(
     }
 }
 
+fn sanitize_plugin_config_patch(
+    plugin_id: &str,
+    patch: &serde_json::Value,
+    config_store: &ConfigStore,
+) -> Option<serde_json::Value> {
+    let mut clean = patch.clone();
+    let obj = clean.as_object_mut()?;
+    match plugin_id {
+        "api-server" | "mcp-server" => {
+            obj.remove("secret");
+            obj.remove("authorizedClients");
+            if let Some(host_val) = obj.get("hostname").and_then(|v| v.as_str()) {
+                let h = host_val.trim();
+                let allowed = matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0" | "::");
+                if !allowed {
+                    return None;
+                }
+            }
+        }
+        "downloader" => {
+            // Download folder can only be updated via the native OS folder picker dialog.
+            obj.remove("downloadFolder");
+        }
+        "sponsorblock" => {
+            if let Some(url) = obj.get("apiURL").and_then(|v| v.as_str())
+                && !url.trim().is_empty()
+                && !crate::plugins::sponsorblock::is_allowed_api_url(url)
+            {
+                return None;
+            }
+        }
+        "synced-lyrics" => {
+            if let Some(url) = obj.get("apiURL").and_then(|v| v.as_str())
+                && !url.trim().is_empty()
+                && !crate::plugins::synced_lyrics::is_allowed_api_url(url)
+            {
+                return None;
+            }
+        }
+        "scrobbler" => {
+            if let Some(scrobblers) = obj.get_mut("scrobblers").and_then(|v| v.as_object_mut()) {
+                let prev_cfg: crate::plugins::scrobbler::ScrobblerConfig =
+                    config_store.plugin_config("scrobbler");
+                if let Some(lfm) = scrobblers.get_mut("lastfm").and_then(|v| v.as_object_mut())
+                    && let Some(new_root) = lfm.get("apiRoot").and_then(|v| v.as_str())
+                {
+                    if !crate::security::is_allowed_external_api_url(
+                        new_root,
+                        crate::plugins::scrobbler::ALLOWED_LASTFM_HOSTS,
+                    ) {
+                        return None;
+                    }
+                    if new_root.trim() != prev_cfg.scrobblers.lastfm.api_root.trim() {
+                        // Never send previously stored session credentials to a different host.
+                        lfm.insert("sessionKey".to_string(), serde_json::Value::String(String::new()));
+                        lfm.insert("token".to_string(), serde_json::Value::String(String::new()));
+                    }
+                }
+                if let Some(lb) = scrobblers.get_mut("listenbrainz").and_then(|v| v.as_object_mut())
+                    && let Some(new_root) = lb.get("apiRoot").and_then(|v| v.as_str())
+                {
+                    if !crate::security::is_allowed_external_api_url(
+                        new_root,
+                        crate::plugins::scrobbler::ALLOWED_LISTENBRAINZ_HOSTS,
+                    ) {
+                        return None;
+                    }
+                    if new_root.trim() != prev_cfg.scrobblers.listenbrainz.api_root.trim() {
+                        lb.insert("token".to_string(), serde_json::Value::String(String::new()));
+                    }
+                }
+            }
+        }
+        "tuna-obs" => {
+            if let Some(host) = obj.get("host").and_then(|v| v.as_str())
+                && !crate::security::is_loopback_host(host)
+            {
+                return None;
+            }
+        }
+        "lumiastream" => {
+            if let Some(ep) = obj.get("endpoint").and_then(|v| v.as_str())
+                && !crate::security::is_loopback_http_url(ep)
+            {
+                return None;
+            }
+        }
+        _ => {}
+    }
+    Some(clean)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn on_plugin_config_changed(
     plugin_id: &str,
@@ -2064,10 +2488,13 @@ fn on_plugin_config_changed(
     media_controls: &mut Option<OsMediaControls>,
     cmd_tx: &mpsc::Sender<PlayerControlCommand>,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
+    mini_player_restore: &mut Option<MiniPlayerRestore>,
+    elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
 ) {
     let cfg = config_store.get();
     menu_bar.sync_checks(&cfg);
-    sync_frontend_config(webview, config_store, diet);
+    sync_frontend_config(webview, config_store, diet, proxy);
     plugin_mgr.notify_config_changed();
 
     if plugin_id == "api-server" {
@@ -2083,18 +2510,48 @@ fn on_plugin_config_changed(
     } else if plugin_id == "shortcuts" {
         let sc: ShortcutsConfig = cfg.plugin_config("shortcuts");
         let errs = shortcuts_bridge.apply_config(&sc);
-        push_runtime_status(webview, diet, serde_json::json!({ "shortcutErrors": errs }));
+        push_runtime_status(
+            webview,
+            diet,
+            proxy,
+            serde_json::json!({ "shortcutErrors": errs }),
+        );
     } else if plugin_id == "taskbar-mediacontrol" {
         if cfg.is_plugin_enabled("taskbar-mediacontrol") {
             if media_controls.is_none() {
-                *media_controls = Some(OsMediaControls::new(raw_hwnd(window), cmd_tx.clone()));
+                let mut mc = OsMediaControls::new(raw_hwnd(window), cmd_tx.clone());
+                let player = plugin_mgr.player.clone();
+                if let Ok(snap) = tokio::runtime::Handle::current().block_on(async {
+                    Ok::<_, ()>(player.snapshot().await)
+                }) {
+                    if let Some(song) = &snap.current_song {
+                        mc.update_song(song);
+                    }
+                    mc.update_playback(snap.is_playing, snap.elapsed_seconds);
+                }
+                *media_controls = Some(mc);
             }
         } else if let Some(mut mc) = media_controls.take() {
             mc.detach();
         }
+    } else if plugin_id == "mini-player"
+        && !cfg.is_plugin_enabled("mini-player")
+        && mini_player_restore
+            .as_ref()
+            .is_some_and(|r| r.mode == CompactWindowMode::MiniPlayer)
+    {
+        apply_mini_player_mode(false, window, webview, config_store, menu_bar, diet, proxy, mini_player_restore, elwt);
+    } else if plugin_id == "picture-in-picture"
+        && !cfg.is_plugin_enabled("picture-in-picture")
+        && mini_player_restore
+            .as_ref()
+            .is_some_and(|r| r.mode == CompactWindowMode::Pip)
+    {
+        apply_pip_mode(false, window, webview, config_store, menu_bar, diet, proxy, mini_player_restore, elwt);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_runtime_options(
     key: &str,
     window: &tao::window::Window,
@@ -2103,6 +2560,7 @@ fn apply_runtime_options(
     menu_bar: &AppMenuBar,
     tray: &mut Option<AppTray>,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
 ) {
     let cfg = config_store.get();
     menu_bar.sync_checks(&cfg);
@@ -2112,13 +2570,13 @@ fn apply_runtime_options(
         "startAtLogin" => autostart::set_start_at_login(cfg.options.start_at_login),
         "hideMenu" => menu_bar.set_visible(window, !cfg.options.hide_menu),
         "customWindowTitle" => {
-            let title = cfg
-                .options
-                .custom_window_title
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "RipePear".to_string());
-            window.set_title(&title);
+            window.set_title(&base_window_title(&cfg));
+        }
+        "language" => {
+            if tray.is_some() {
+                let lang = Language::from_opt(cfg.options.language.as_deref());
+                *tray = AppTray::create(lang);
+            }
         }
         "tray" => {
             if cfg.options.tray && tray.is_none() {
@@ -2130,7 +2588,7 @@ fn apply_runtime_options(
         }
         _ => {}
     }
-    sync_frontend_config(webview, config_store, diet);
+    sync_frontend_config(webview, config_store, diet, proxy);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2146,6 +2604,9 @@ fn handle_menu_action(
     media_controls: &mut Option<OsMediaControls>,
     cmd_tx: &mpsc::Sender<PlayerControlCommand>,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
+    mini_player_restore: &mut Option<MiniPlayerRestore>,
+    elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
 ) {
     match action {
         MenuAction::OpenSettings => {
@@ -2155,6 +2616,7 @@ fn handle_menu_action(
                 webview,
                 config_store,
                 diet,
+                proxy,
             );
         }
         MenuAction::TogglePlugin(id) => {
@@ -2175,19 +2637,25 @@ fn handle_menu_action(
                 media_controls,
                 cmd_tx,
                 diet,
+                proxy,
+                mini_player_restore,
+                elwt,
             );
         }
         MenuAction::ToggleOption(key) => {
             if key == "startMinimized" {
-                let current = config_store.get();
-                let next_visible = !current.options.app_visible;
-                config_store.set_option_value("appVisible", &serde_json::Value::Bool(next_visible));
-                if !next_visible && !current.options.tray {
-                    config_store.set_option_value("tray", &serde_json::Value::Bool(true));
-                    apply_runtime_options("tray", window, webview, config_store, menu_bar, tray, diet);
-                } else {
-                    apply_runtime_options("appVisible", window, webview, config_store, menu_bar, tray, diet);
-                }
+                let changed_tray = config_store.update(|c| {
+                    let next_visible = !c.options.app_visible;
+                    c.options.app_visible = next_visible;
+                    if !next_visible && !c.options.tray {
+                        c.options.tray = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let opt_key = if changed_tray { "tray" } else { "appVisible" };
+                apply_runtime_options(opt_key, window, webview, config_store, menu_bar, tray, diet, proxy);
             } else {
                 let current = config_store.get();
                 let cur_val = match key {
@@ -2200,12 +2668,31 @@ fn handle_menu_action(
                     _ => false,
                 };
                 config_store.set_option_value(key, &serde_json::Value::Bool(!cur_val));
-                apply_runtime_options(key, window, webview, config_store, menu_bar, tray, diet);
+                apply_runtime_options(key, window, webview, config_store, menu_bar, tray, diet, proxy);
             }
         }
-        MenuAction::AddTheme => pick_and_add_theme(webview, config_store, diet),
+        MenuAction::AddTheme => {
+            let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
+            if !spawn_file_dialog(
+                window,
+                config_store,
+                proxy,
+                || {
+                    rfd::FileDialog::new()
+                        .add_filter("CSS Theme", &["css"])
+                        .pick_file()
+                },
+                UserEvent::ThemeFilePicked,
+            ) {
+                let msg_js = serde_json::json!(crate::i18n::tr(lang, "toast.dialog_busy"));
+                let js = format!(
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2400);"
+                );
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
+            }
+        }
         MenuAction::Reload => {
-            eval_script_resuming(webview, "location.reload();", diet);
+            let _ = eval_script_resuming(webview, "location.reload();", diet, proxy);
         }
         MenuAction::ToggleDevTools => {
             #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -2229,6 +2716,7 @@ fn handle_menu_action(
                 webview,
                 config_store,
                 diet,
+                proxy,
             );
         }
         MenuAction::GoForward => {
@@ -2238,6 +2726,7 @@ fn handle_menu_action(
                 webview,
                 config_store,
                 diet,
+                proxy,
             );
         }
         MenuAction::GoHome => {
@@ -2247,6 +2736,7 @@ fn handle_menu_action(
                 webview,
                 config_store,
                 diet,
+                proxy,
             );
         }
         MenuAction::About => {
@@ -2256,35 +2746,17 @@ fn handle_menu_action(
     }
 }
 
-fn pick_and_add_theme(
-    webview: &wry::WebView,
-    config_store: &ConfigStore,
-    diet: &mut TrayDietState,
-) {
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("CSS Theme", &["css"])
-        .pick_file()
-    {
-        let p = path.to_string_lossy().into_owned();
-        config_store.update(|c| {
-            if !c.options.themes.contains(&p) {
-                c.options.themes.push(p);
-            }
-        });
-        sync_frontend_config(webview, config_store, diet);
-    }
-}
-
 fn push_runtime_status(
     webview: &wry::WebView,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
     patch: serde_json::Value,
 ) {
     let js_val = serde_json::to_string(&patch).unwrap_or_else(|_| "{}".into());
     let js = format!(
         "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onRuntimeStatus) window.__PEAR_CONTROL__.onRuntimeStatus({js_val});"
     );
-    eval_script_resuming(webview, &js, diet);
+    eval_ui_script_if_awake(webview, &js, diet, proxy);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2343,6 +2815,7 @@ fn restore_compact_window(
     prev: MiniPlayerRestore,
     window: &tao::window::Window,
     menu_bar: &AppMenuBar,
+    elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
 ) {
     window.set_min_inner_size(None::<LogicalSize<u32>>);
     window.set_decorations(prev.decorations);
@@ -2355,6 +2828,13 @@ fn restore_compact_window(
     if let Some(pos) = prev.outer_pos
         && pos.x > -30000
         && pos.y > -30000
+        && position_visible_on_monitors(
+            pos.x,
+            pos.y,
+            prev.inner_size.width,
+            prev.inner_size.height,
+            elwt,
+        )
     {
         window.set_outer_position(pos);
     }
@@ -2363,6 +2843,7 @@ fn restore_compact_window(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_mini_player_mode(
     enabled: bool,
     window: &tao::window::Window,
@@ -2370,17 +2851,20 @@ fn apply_mini_player_mode(
     config_store: &ConfigStore,
     menu_bar: &AppMenuBar,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
     restore_slot: &mut Option<MiniPlayerRestore>,
+    elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
 ) {
     let cfg = config_store.get();
     if enabled {
         if let Some(prev) = restore_slot.as_mut() {
             if prev.mode == CompactWindowMode::Pip {
                 prev.mode = CompactWindowMode::MiniPlayer;
-                eval_script_resuming(
+                let _ = eval_script_resuming(
                     webview,
                     "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onPipModeChanged) window.__PEAR_CONTROL__.onPipModeChanged(false);",
                     diet,
+                    proxy,
                 );
             }
         } else {
@@ -2409,15 +2893,18 @@ fn apply_mini_player_mode(
         window.set_inner_size(LogicalSize::new(380u32, 120u32));
         #[cfg(windows)]
         apply_windows_rounded_corners(window);
-    } else if let Some(prev) = restore_slot.take() {
-        restore_compact_window(prev, window, menu_bar);
+    } else if restore_slot.as_ref().is_some_and(|r| r.mode == CompactWindowMode::MiniPlayer)
+        && let Some(prev) = restore_slot.take()
+    {
+        restore_compact_window(prev, window, menu_bar, elwt);
     }
     let js = format!(
         "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onMiniPlayerChanged) window.__PEAR_CONTROL__.onMiniPlayerChanged({enabled});"
     );
-    eval_script_resuming(webview, &js, diet);
+    let _ = eval_script_resuming(webview, &js, diet, proxy);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_pip_mode(
     enabled: bool,
     window: &tao::window::Window,
@@ -2425,16 +2912,19 @@ fn apply_pip_mode(
     config_store: &ConfigStore,
     menu_bar: &AppMenuBar,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
     restore_slot: &mut Option<MiniPlayerRestore>,
+    elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
 ) {
     if enabled {
         if let Some(prev) = restore_slot.as_mut() {
             if prev.mode == CompactWindowMode::MiniPlayer {
                 prev.mode = CompactWindowMode::Pip;
-                eval_script_resuming(
+                let _ = eval_script_resuming(
                     webview,
                     "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onMiniPlayerChanged) window.__PEAR_CONTROL__.onMiniPlayerChanged(false);",
                     diet,
+                    proxy,
                 );
             }
         } else {
@@ -2458,18 +2948,21 @@ fn apply_pip_mode(
         window.set_inner_size(LogicalSize::new(384u32, 224u32));
         #[cfg(windows)]
         apply_windows_rounded_corners(window);
-    } else if let Some(prev) = restore_slot.take() {
-        restore_compact_window(prev, window, menu_bar);
+    } else if restore_slot.as_ref().is_some_and(|r| r.mode == CompactWindowMode::Pip)
+        && let Some(prev) = restore_slot.take()
+    {
+        restore_compact_window(prev, window, menu_bar, elwt);
     }
     let js = format!(
         "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.onPipModeChanged) window.__PEAR_CONTROL__.onPipModeChanged({enabled});"
     );
-    eval_script_resuming(webview, &js, diet);
+    let _ = eval_script_resuming(webview, &js, diet, proxy);
 }
 
 #[cfg(windows)]
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+fn copy_to_clipboard(window: &tao::window::Window, text: &str) -> Result<(), String> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
@@ -2480,7 +2973,11 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     const CF_UNICODETEXT_FMT: u32 = 13;
 
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+    let byte_len = wide
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| "Clipboard text length overflow".to_string())?;
+    let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
 
     unsafe {
         let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len)
@@ -2493,11 +2990,31 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
 
-        if let Err(e) = OpenClipboard(None) {
-            let _ = GlobalFree(Some(hmem));
-            return Err(format!("OpenClipboard failed: {e}"));
+        let mut opened = false;
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match OpenClipboard(Some(hwnd)) {
+                Ok(()) => {
+                    opened = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
         }
-        let _ = EmptyClipboard();
+        if !opened {
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("OpenClipboard failed: {last_err}"));
+        }
+        if let Err(e) = EmptyClipboard() {
+            let _ = CloseClipboard();
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("EmptyClipboard failed: {e}"));
+        }
         let set_res = SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)));
         let _ = CloseClipboard();
         if let Err(e) = set_res {
@@ -2509,7 +3026,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn copy_to_clipboard(_text: &str) -> Result<(), String> {
+fn copy_to_clipboard(_window: &tao::window::Window, _text: &str) -> Result<(), String> {
     Err("Clipboard unsupported on this platform".to_string())
 }
 
@@ -2517,11 +3034,12 @@ fn sync_frontend_config(
     webview: &wry::WebView,
     config_store: &ConfigStore,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
 ) {
     let cfg = config_store.get();
-    let themes = config_store.load_theme_css();
+    let themes = diet.load_themes_cached(config_store);
     let js = frontend::build_sync_state_js(&cfg, &themes);
-    eval_script_resuming(webview, &js, diet);
+    let _ = eval_script_resuming(webview, &js, diet, proxy);
 }
 
 fn handle_control_cmd(
@@ -2530,10 +3048,11 @@ fn handle_control_cmd(
     webview: &wry::WebView,
     config_store: &ConfigStore,
     diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
 ) {
     match &cmd {
-        PlayerControlCommand::Reload | PlayerControlCommand::ForceReload => {
-            eval_script_resuming(webview, "location.reload();", diet);
+        PlayerControlCommand::Reload => {
+            let _ = eval_script_resuming(webview, "location.reload();", diet, proxy);
         }
         PlayerControlCommand::SetFullscreen(fs) => {
             window.set_fullscreen(if *fs {
@@ -2542,15 +3061,15 @@ fn handle_control_cmd(
                 None
             });
             if let Some(js) = cmd.to_js() {
-                eval_script_resuming(webview, &js, diet);
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
             }
         }
-        PlayerControlCommand::SyncConfig | PlayerControlCommand::InjectThemes => {
-            sync_frontend_config(webview, config_store, diet);
+        PlayerControlCommand::SyncConfig => {
+            sync_frontend_config(webview, config_store, diet, proxy);
         }
         _ => {
             if let Some(js) = cmd.to_js() {
-                eval_script_resuming(webview, &js, diet);
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
             }
         }
     }
