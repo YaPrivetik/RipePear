@@ -661,9 +661,12 @@ async fn set_volume_handler(
     Json(body): Json<VolumePayload>,
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
+    if body.volume > 100 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     Ok(dispatch_cmd(
         &state,
-        PlayerControlCommand::SetVolume(body.volume.min(100)),
+        PlayerControlCommand::SetVolume(body.volume),
         headless.0,
     ))
 }

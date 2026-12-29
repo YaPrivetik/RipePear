@@ -2469,9 +2469,12 @@ fn sanitize_plugin_config_patch(
         "api-server" | "mcp-server" => {
             obj.remove("secret");
             obj.remove("authorizedClients");
+            // Never allow WebView IPC (reachable from page JS) to expose servers on LAN or disable auth.
+            obj.remove("authStrategy");
+            obj.remove("authRequired");
             if let Some(host_val) = obj.get("hostname").and_then(|v| v.as_str()) {
                 let h = host_val.trim();
-                let allowed = matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0" | "::");
+                let allowed = matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]");
                 if !allowed {
                     return None;
                 }
@@ -2521,8 +2524,10 @@ fn sanitize_plugin_config_patch(
                             return None;
                         }
                         if new_root.trim() != prev_cfg.scrobblers.lastfm.api_root.trim() {
-                            // Never send previously stored session credentials to a different host.
+                            // Never send previously stored credentials to a different host.
                             root_changed = true;
+                            lfm.insert("apiKey".to_string(), serde_json::Value::String(String::new()));
+                            lfm.insert("secret".to_string(), serde_json::Value::String(String::new()));
                             lfm.insert("sessionKey".to_string(), serde_json::Value::String(String::new()));
                             lfm.insert("token".to_string(), serde_json::Value::String(String::new()));
                         }

@@ -129,8 +129,11 @@ where
                 Some(h)
             }
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-                let _ = try_forward_to_existing(&port_file, forward_url);
-                return InstanceAcquisition::SecondaryForwarded;
+                if try_forward_to_existing(&port_file, forward_url) {
+                    return InstanceAcquisition::SecondaryForwarded;
+                }
+                warn!("Existing instance mutex denied access and wake forwarding failed");
+                return InstanceAcquisition::SecondaryForwardFailed;
             }
             Err(e) => {
                 warn!("CreateMutexW failed: {}", e);
@@ -271,12 +274,20 @@ fn try_forward_to_existing(port_file: &Path, forward_url: Option<&str>) -> bool 
                 #[cfg(not(windows))]
                 let _ = pid_opt;
 
+                let body = forward_url.unwrap_or("FOCUS");
+                let payload = format!("{tok}\n{body}");
+                const MAX_WAKE_BYTES: usize = 16 * 1024;
+                if payload.len() > MAX_WAKE_BYTES {
+                    warn!(
+                        "Refusing to forward oversized single-instance wake payload ({} bytes > {MAX_WAKE_BYTES})",
+                        payload.len()
+                    );
+                    return false;
+                }
                 let addr = SocketAddr::from(([127, 0, 0, 1], port));
                 if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300))
                 {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                    let body = forward_url.unwrap_or("FOCUS");
-                    let payload = format!("{tok}\n{body}");
                     if stream.write_all(payload.as_bytes()).is_ok() {
                         return true;
                     }

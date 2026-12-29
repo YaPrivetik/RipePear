@@ -671,9 +671,19 @@
       });
   }
 
+  function parseFadeMs(raw, fallbackMs) {
+    if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") {
+      return fallbackMs;
+    }
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallbackMs;
+  }
+
   function setCrossfadeVolume(video, vol) {
     if (!video) return;
-    const clamped = Math.max(0, Math.min(1, Number(vol)));
+    const rawNum = Number(vol);
+    if (!Number.isFinite(rawNum)) return;
+    const clamped = Math.max(0, Math.min(1, rawNum));
     runtime.lastCrossfadeVol = clamped;
     runtime.lastCrossfadeSetAt = performance.now();
     window.__PEAR_CROSSFADE_ACTIVE__ = true;
@@ -715,8 +725,7 @@
     runtime.fadeOutFloorVol = null;
     runtime.pendingFadeIn = false;
 
-    const rawFadeIn = pCfg("crossfade").fadeInMs;
-    const fadeInMs = Math.max(0, Math.min(8000, Number.isFinite(Number(rawFadeIn)) ? Number(rawFadeIn) : 1500));
+    const fadeInMs = Math.max(0, Math.min(8000, parseFadeMs(pCfg("crossfade").fadeInMs, 1500)));
     const targetVol = resolveCrossfadeTargetVol(video);
     if (fadeInMs <= 0) {
       setCrossfadeVolume(video, targetVol);
@@ -2352,8 +2361,7 @@
       if (isEnabled("crossfade")) {
         const v = document.querySelector("video");
         if (v) {
-          const rawFadeOut = pCfg("crossfade").fadeOutMs;
-          const fadeOutSecs = Math.max(0, Math.min(8, (Number.isFinite(Number(rawFadeOut)) ? Number(rawFadeOut) : 1500) / 1000));
+          const fadeOutSecs = Math.max(0, Math.min(8, parseFadeMs(pCfg("crossfade").fadeOutMs, 1500) / 1000));
           const inOldTail =
             fadeOutSecs > 0 &&
             (v.currentTime || 0) > 3 &&
@@ -2387,8 +2395,7 @@
       }
       // Crossfade fade-out / delayed fade-in
       if (isEnabled("crossfade") && video && Number.isFinite(video.duration) && video.duration > 10) {
-        const rawFadeOut = pCfg("crossfade").fadeOutMs;
-        const fadeOutSecs = Math.max(0, Math.min(8, (Number.isFinite(Number(rawFadeOut)) ? Number(rawFadeOut) : 1500) / 1000));
+        const fadeOutSecs = Math.max(0, Math.min(8, parseFadeMs(pCfg("crossfade").fadeOutMs, 1500) / 1000));
         const remaining = video.duration - elapsed;
         if ((runtime.pendingFadeIn || runtime.fadingOutActive) && elapsed < 2.5) {
           startCrossfadeFadeIn(video);
@@ -2550,12 +2557,16 @@
       renderLyricsPanel();
     },
     applyVolumeCurve(linear) {
-      if (!isEnabled("exponential-volume")) return linear;
-      return Math.pow(Math.max(0, Math.min(1, linear)), 2.2);
+      const n = Number(linear);
+      if (!Number.isFinite(n)) return 0;
+      if (!isEnabled("exponential-volume")) return Math.max(0, Math.min(1, n));
+      return Math.pow(Math.max(0, Math.min(1, n)), 2.2);
     },
     invertVolumeCurve(curved) {
-      if (!isEnabled("exponential-volume")) return curved;
-      return Math.pow(Math.max(0, Math.min(1, curved)), 1 / 2.2);
+      const n = Number(curved);
+      if (!Number.isFinite(n)) return 0;
+      if (!isEnabled("exponential-volume")) return Math.max(0, Math.min(1, n));
+      return Math.pow(Math.max(0, Math.min(1, n)), 1 / 2.2);
     },
   };
 })();

@@ -209,7 +209,10 @@ impl AppConfig {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let normalized = normalize_ytm_url(trimmed);
-                if allow_local_and_about || is_valid_ytm_url(&normalized) {
+                let local_ok = allow_local_and_about
+                    && (normalized.eq_ignore_ascii_case("about:blank")
+                        || crate::security::is_loopback_http_url(&normalized));
+                if local_ok || is_valid_ytm_url(&normalized) {
                     return normalized;
                 }
                 warn!("Rejected untrusted CLI startup URL: {}", normalized);
@@ -347,59 +350,99 @@ impl AppConfig {
                 }
             }
             "plugins.auth-proxy-adapter.proxy" => {
-                if let Some(obj) = self
+                let entry = self
                     .plugins
-                    .get_mut("auth-proxy-adapter")
-                    .and_then(|v| v.as_object_mut())
-                {
+                    .entry("auth-proxy-adapter".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if !entry.is_object() {
+                    *entry = serde_json::json!({});
+                }
+                if let Some(obj) = entry.as_object_mut() {
                     obj.insert("proxy".to_string(), jval);
                 }
             }
             "plugins.api-server.secret" => {
-                if let Some(obj) = self
+                let entry = self
                     .plugins
-                    .get_mut("api-server")
-                    .and_then(|v| v.as_object_mut())
-                {
+                    .entry("api-server".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if !entry.is_object() {
+                    *entry = serde_json::json!({});
+                }
+                if let Some(obj) = entry.as_object_mut() {
                     obj.insert("secret".to_string(), jval);
                 }
             }
             "plugins.mcp-server.secret" => {
-                if let Some(obj) = self
+                let entry = self
                     .plugins
-                    .get_mut("mcp-server")
-                    .and_then(|v| v.as_object_mut())
-                {
+                    .entry("mcp-server".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if !entry.is_object() {
+                    *entry = serde_json::json!({});
+                }
+                if let Some(obj) = entry.as_object_mut() {
                     obj.insert("secret".to_string(), jval);
                 }
             }
             "plugins.scrobbler.scrobblers.lastfm.secret"
             | "plugins.scrobbler.scrobblers.lastfm.sessionKey"
             | "plugins.scrobbler.scrobblers.lastfm.token" => {
-                if let Some(field) = key.rsplit('.').next()
-                    && let Some(lfm) = self
+                if let Some(field) = key.rsplit('.').next() {
+                    let sc = self
                         .plugins
-                        .get_mut("scrobbler")
-                        .and_then(|v| v.as_object_mut())
-                        .and_then(|m| m.get_mut("scrobblers"))
-                        .and_then(|v| v.as_object_mut())
-                        .and_then(|s| s.get_mut("lastfm"))
-                        .and_then(|v| v.as_object_mut())
-                {
-                    lfm.insert(field.to_string(), jval);
+                        .entry("scrobbler".to_string())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !sc.is_object() {
+                        *sc = serde_json::json!({});
+                    }
+                    if let Some(sc_obj) = sc.as_object_mut() {
+                        let sgs = sc_obj
+                            .entry("scrobblers".to_string())
+                            .or_insert_with(|| serde_json::json!({}));
+                        if !sgs.is_object() {
+                            *sgs = serde_json::json!({});
+                        }
+                        if let Some(sgs_obj) = sgs.as_object_mut() {
+                            let lfm = sgs_obj
+                                .entry("lastfm".to_string())
+                                .or_insert_with(|| serde_json::json!({}));
+                            if !lfm.is_object() {
+                                *lfm = serde_json::json!({});
+                            }
+                            if let Some(lfm_obj) = lfm.as_object_mut() {
+                                lfm_obj.insert(field.to_string(), jval);
+                            }
+                        }
+                    }
                 }
             }
             "plugins.scrobbler.scrobblers.listenbrainz.token" => {
-                if let Some(lb) = self
+                let sc = self
                     .plugins
-                    .get_mut("scrobbler")
-                    .and_then(|v| v.as_object_mut())
-                    .and_then(|m| m.get_mut("scrobblers"))
-                    .and_then(|v| v.as_object_mut())
-                    .and_then(|s| s.get_mut("listenbrainz"))
-                    .and_then(|v| v.as_object_mut())
-                {
-                    lb.insert("token".to_string(), jval);
+                    .entry("scrobbler".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if !sc.is_object() {
+                    *sc = serde_json::json!({});
+                }
+                if let Some(sc_obj) = sc.as_object_mut() {
+                    let sgs = sc_obj
+                        .entry("scrobblers".to_string())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !sgs.is_object() {
+                        *sgs = serde_json::json!({});
+                    }
+                    if let Some(sgs_obj) = sgs.as_object_mut() {
+                        let lb = sgs_obj
+                            .entry("listenbrainz".to_string())
+                            .or_insert_with(|| serde_json::json!({}));
+                        if !lb.is_object() {
+                            *lb = serde_json::json!({});
+                        }
+                        if let Some(lb_obj) = lb.as_object_mut() {
+                            lb_obj.insert("token".to_string(), jval);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -723,8 +766,15 @@ impl ConfigStore {
                             }
                             let _ = fs::rename(&corrupt_path, &rotated);
                         }
-                        let _ = fs::rename(&config_path, &corrupt_path)
-                            .or_else(|_| fs::copy(&config_path, &corrupt_path).map(|_| ()));
+                        if let Err(backup_err) = fs::rename(&config_path, &corrupt_path)
+                            .or_else(|_| fs::copy(&config_path, &corrupt_path).map(|_| ()))
+                        {
+                            warn!(
+                                "Failed to back up corrupt config.json ({}); enabling read-only fallback",
+                                backup_err
+                            );
+                            read_only_fallback = true;
+                        }
                         AppConfig::default()
                     }
                 }

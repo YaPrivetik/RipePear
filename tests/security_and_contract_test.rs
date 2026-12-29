@@ -977,3 +977,132 @@ fn bug_011_ws_validate_remote_command_bounds() {
     assert!(api_server::validate_remote_command(&PlayerControlCommand::Search("a".repeat(257))).is_err());
     assert!(api_server::validate_remote_command(&PlayerControlCommand::Search("я".repeat(200))).is_ok());
 }
+
+#[tokio::test]
+async fn pass2_remediation_regressions_hyp004_hyp005_hyp006_brk001_crit022() {
+    // HYP-004: tag vs version semver mismatch & prerelease rejected before network
+    let dead_proxy_http = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+    let tag_ver_mismatch = UpdateInfo {
+        version: "0.5.1".into(),
+        tag: "v9.9.9".into(),
+        download_url:
+            "https://github.com/YaPrivetik/RipePear/releases/download/v9.9.9/ripepear.exe".into(),
+        html_url: "https://github.com/YaPrivetik/RipePear/releases/tag/v9.9.9".into(),
+        expected_sha256: Some("0".repeat(64)),
+        expected_sig_url: Some(
+            "https://github.com/YaPrivetik/RipePear/releases/download/v9.9.9/ripepear.exe.sig"
+                .into(),
+        ),
+    };
+    let err = download_and_stage_update_verified(&dead_proxy_http, &tag_ver_mismatch)
+        .await
+        .unwrap_err();
+    assert!(err.contains("does not match"), "expected mismatch err: {err}");
+
+    let prerelease = UpdateInfo {
+        version: "9.9.9-rc.1".into(),
+        tag: "v9.9.9-rc.1".into(),
+        download_url:
+            "https://github.com/YaPrivetik/RipePear/releases/download/v9.9.9-rc.1/ripepear.exe".into(),
+        html_url: "https://github.com/YaPrivetik/RipePear/releases/tag/v9.9.9-rc.1".into(),
+        expected_sha256: Some("0".repeat(64)),
+        expected_sig_url: Some(
+            "https://github.com/YaPrivetik/RipePear/releases/download/v9.9.9-rc.1/ripepear.exe.sig"
+                .into(),
+        ),
+    };
+    let err_pre = download_and_stage_update_verified(&dead_proxy_http, &prerelease)
+        .await
+        .unwrap_err();
+    assert!(err_pre.to_ascii_lowercase().contains("prerelease"), "expected prerelease err: {err_pre}");
+
+    // HYP-005: removing plugin entry in memory must NOT drop preserved DPAPI blob on save()
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "plugins": {
+                "auth-proxy-adapter": { "enabled": true, "proxy": "dpapi:deadbeef" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = ConfigStore::load_from_dir(tmp.path());
+    store.update(|c| {
+        c.plugins.remove("auth-proxy-adapter");
+    });
+    let disk_after = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(disk_after.contains("dpapi:deadbeef"), "preserved blob dropped when plugin entry removed: {disk_after}");
+
+    // BRK-001: allow_local_and_about only permits about:blank, loopback, or music.youtube.com
+    let cfg = store.get();
+    assert_eq!(
+        cfg.effective_startup_url_validated(Some("about:blank"), true),
+        "about:blank"
+    );
+    assert_eq!(
+        cfg.effective_startup_url_validated(Some("http://127.0.0.1:8080/test"), true),
+        "http://127.0.0.1:8080/test"
+    );
+    assert_eq!(
+        cfg.effective_startup_url_validated(Some("http://evil.example"), true),
+        "https://music.youtube.com"
+    );
+
+    // CRIT-022: CSV formula guard strips leading UTF-8 BOM
+    let mut hstore = HistoryStore::load(tmp.path().join("history.json"));
+    hstore.record_in_memory(
+        HistoryEntry {
+            video_id: "bomvid12345".into(),
+            title: "\u{FEFF}=cmd|'/C calc'!A0".into(),
+            artist: "Safe".into(),
+            album: None,
+            duration: 60.0,
+            played_at_unix: 1,
+            url: "https://music.youtube.com/watch?v=bomvid12345".into(),
+        },
+        10,
+    );
+    let csv = hstore.export_csv();
+    assert!(csv.contains("'\u{FEFF}=cmd|'/C calc'!A0"), "BOM-prefixed formula unguarded: {csv}");
+
+    // HYP-006: HTTP POST /api/v1/volume rejects >100 with 400 (matching WS)
+    let api_dir = TempDir::new().unwrap();
+    let api_store = ConfigStore::load_from_dir(api_dir.path());
+    api_store.update(|c| {
+        c.set_plugin_config(
+            "api-server",
+            &ApiServerConfig {
+                enabled: true,
+                hostname: "127.0.0.1".into(),
+                port: 0,
+                auth_strategy: AuthStrategy::None,
+                ..Default::default()
+            },
+        );
+    });
+    let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+    let state = ApiState {
+        player: SharedPlayerState::new(),
+        config_store: api_store,
+        cmd_tx,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = api_server::serve_with_listener_options(listener, state, false).await;
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/volume"))
+        .json(&json!({ "volume": 250 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    srv.abort();
+}

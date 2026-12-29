@@ -359,24 +359,26 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         .unwrap();
     assert_eq!(received.as_deref(), Some(long_unicode_url.as_str()));
 
-    // BUG-020: oversized (>16 KiB) wake payload must be rejected, not silently truncated
-    let port_raw = std::fs::read_to_string(si_dir.join("instance.port")).unwrap();
-    let mut lines = port_raw.lines();
-    let port: u16 = lines.next().unwrap().trim().parse().unwrap();
-    let _pid = lines.next().unwrap();
-    let tok = lines.next().unwrap().trim().to_string();
-    {
-        use std::io::Write;
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let big = format!("{tok}\nhttps://music.youtube.com/watch?v={}\n", "a".repeat(20_000));
-        let _ = s.write_all(big.as_bytes());
-    }
+    // BUG-020 / HYP-003: oversized (>16 KiB) wake payload must return SecondaryForwardFailed and not deliver
+    let si_dir_big = si_dir.clone();
+    let big_url = format!("https://music.youtube.com/watch?v={}", "a".repeat(20_000));
+    let big_failed = tokio::task::spawn_blocking(move || {
+        matches!(
+            single_instance::acquire_or_forward(&si_dir_big, Some(&big_url), |_| {}),
+            InstanceAcquisition::SecondaryForwardFailed
+        )
+    })
+    .await
+    .unwrap();
+    assert!(big_failed, "oversized wake payload must return SecondaryForwardFailed");
     assert!(
         tokio::time::timeout(Duration::from_millis(250), wake_rx.recv())
             .await
             .is_err(),
         "oversized wake payload must be rejected instead of truncated"
     );
+    let port_raw = std::fs::read_to_string(si_dir.join("instance.port")).unwrap();
+    let port: u16 = port_raw.lines().next().unwrap().trim().parse().unwrap();
 
     // BUG-020: missing token in instance.port must fail forwarding instead of reporting SecondaryForwarded
     std::fs::write(si_dir.join("instance.port"), format!("{port}\n9999\n")).unwrap();

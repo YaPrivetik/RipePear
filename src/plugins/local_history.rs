@@ -247,7 +247,7 @@ impl HistoryStore {
 
     pub fn export_csv(&self) -> String {
         fn csv_cell(raw: &str) -> String {
-            let trimmed = raw.trim_start();
+            let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
             let starts_formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
                 || trimmed.starts_with(['=', '+', '-', '@']);
             let mut sanitized = if starts_formula {

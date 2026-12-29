@@ -342,6 +342,17 @@ pub async fn download_and_stage_update_verified(
             info.tag
         ));
     }
+    if parse_semver(&info.tag) != parse_semver(&info.version) {
+        return Err(format!(
+            "Update tag '{}' does not match version '{}'",
+            info.tag, info.version
+        ));
+    }
+    let tag_core = info.tag.trim().trim_start_matches(['v', 'V']);
+    let ver_core = info.version.trim().trim_start_matches(['v', 'V']);
+    if tag_core.contains('-') || ver_core.contains('-') {
+        return Err("Refusing prerelease update payload".to_string());
+    }
     if !is_allowed_release_download(&info.download_url) {
         return Err("Blocked untrusted update download URL".to_string());
     }

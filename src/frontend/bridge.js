@@ -374,7 +374,12 @@
             cachePlayerMetadata(song);
             const activeId = getActiveVideoId();
             if (!state.currentSong || !song.videoId || !activeId || song.videoId === activeId) {
-              setTimeout(() => handleExtractedSong(song), 15);
+              setTimeout(() => {
+                const nowId = getActiveVideoId();
+                if (!song.videoId || !nowId || song.videoId === nowId) {
+                  handleExtractedSong(song);
+                }
+              }, 15);
             }
           }
           if (isPluginEnabled("do-not-track") && data && typeof data === "object") {
@@ -406,6 +411,7 @@
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url) {
+    this.__pearReqSeq = (this.__pearReqSeq || 0) + 1;
     if (this.__pearBlocked) {
       this.__pearBlocked = false;
       try {
@@ -421,8 +427,10 @@
   XMLHttpRequest.prototype.send = function () {
     if (shouldBlockUrl(this.__pearUrl)) {
       const xhr = this;
+      const seq = (xhr.__pearReqSeq = (xhr.__pearReqSeq || 0) + 1);
       xhr.__pearBlocked = true;
       queueMicrotask(() => {
+        if (xhr.__pearReqSeq !== seq || !xhr.__pearBlocked) return;
         try {
           Object.defineProperty(xhr, "status", { configurable: true, get: () => 204 });
           Object.defineProperty(xhr, "readyState", { configurable: true, get: () => 4 });

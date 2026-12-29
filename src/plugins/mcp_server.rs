@@ -2635,16 +2635,18 @@ pub fn run_stdio_bridge(
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Result<Value, _> = serde_json::from_str(trimmed);
-        let req_id = parsed
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("id"))
-            .cloned();
-        let is_notification = parsed
-            .as_ref()
-            .ok()
-            .is_some_and(|v| v.get("id").is_none() && v.get("method").is_some());
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = jsonrpc_error(Value::Null, -32700, format!("Parse error: {e}"));
+                let _ = writeln!(out, "{err}");
+                let _ = out.flush();
+                continue;
+            }
+        };
+        let req_id = parsed.get("id").cloned();
+        let is_notification =
+            parsed.get("id").is_none() && parsed.get("method").is_some();
 
         let resp_line = rt.block_on(async {
             let mut req = client
