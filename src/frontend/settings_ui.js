@@ -254,6 +254,8 @@
         return;
       }
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         input.blur();
         return;
       }
@@ -286,7 +288,7 @@
     const applyDevs = (devs) => {
       if (!sel.isConnected) return;
       for (const d of devs) {
-        if (d.kind === "audiooutput") {
+        if (d.kind === "audiooutput" && d.deviceId !== "default") {
           const o = el("option", "", d.label || (L("Устройство ", "Device ") + d.deviceId.slice(0, 8)));
           o.value = d.deviceId;
           if (selectedId === d.deviceId) o.selected = true;
@@ -423,6 +425,7 @@
       thrIn.max = "0";
       thrIn.step = "1";
       thrIn.value = String(thrVal);
+      thrIn.setAttribute("aria-label", L("Порог срабатывания", "Threshold"));
       thrIn.addEventListener("input", () => {
         const v = Number(thrIn.value);
         thrLbl.textContent = L(`Порог срабатывания: ${v} dB`, `Threshold: ${v} dB`);
@@ -442,6 +445,7 @@
       ratIn.max = "20";
       ratIn.step = "1";
       ratIn.value = String(ratioVal);
+      ratIn.setAttribute("aria-label", L("Коэффициент сжатия", "Ratio"));
       ratIn.addEventListener("input", () => {
         const v = Number(ratIn.value);
         ratLbl.textContent = L(`Коэффициент сжатия: ${v}:1`, `Ratio: ${v}:1`);
@@ -471,11 +475,14 @@
       box.appendChild(grid);
 
       const errs = getRuntimeStatus().shortcutErrors || [];
+      const warnBox = el("div", "pear-status-banner pear-status-banner--error");
+      warnBox.id = "pear-shortcut-errors";
       if (errs.length) {
-        const warnBox = el("div", "pear-status-banner pear-status-banner--error");
         warnBox.textContent = errs.map((e) => `${e.action} (${e.accelerator}): ${e.reason}`).join("; ");
-        box.appendChild(warnBox);
+      } else {
+        warnBox.style.display = "none";
       }
+      box.appendChild(warnBox);
       return box;
     }
 
@@ -598,10 +605,10 @@
           port: p,
           isLoopback: loopback,
           endpointUrl: `http://${connectH}:${p}/mcp`,
-          effectiveAuthRequired: Boolean(authReq) || !loopback,
+          effectiveAuthRequired: (authReq !== false) || !loopback,
         };
       };
-      const initMeta = computeMcpMeta(pCfg.hostname, pCfg.port, pCfg.authRequired);
+      const initMeta = computeMcpMeta(pCfg.hostname, pCfg.port, pCfg.authRequired !== false);
       let currentEndpointUrl = initMeta.endpointUrl;
 
       const banner = el(
@@ -654,7 +661,7 @@
       hostIn.addEventListener("change", () => {
         const nextHost = hostIn.value.trim() || "127.0.0.1";
         patchFn({ hostname: nextHost });
-        updatePreview(nextHost, portIn.value, pCfg.authRequired);
+        updatePreview(nextHost, portIn.value, pCfg.authRequired !== false);
       });
       hostField.appendChild(hostIn);
       grid.appendChild(hostField);
@@ -671,7 +678,7 @@
         const val = Math.max(1024, Math.min(65535, Math.round(Number(portIn.value) || 26539)));
         portIn.value = String(val);
         patchFn({ port: val });
-        updatePreview(hostIn.value, val, pCfg.authRequired);
+        updatePreview(hostIn.value, val, pCfg.authRequired !== false);
       });
       portField.appendChild(portIn);
       grid.appendChild(portField);
@@ -679,7 +686,7 @@
 
       const authRow = createLabeledToggle(
         L("Требовать Bearer-токен (изменяется в config.json)", "Require Bearer Token (edit in config.json)"),
-        Boolean(pCfg.authRequired),
+        pCfg.authRequired !== false,
         () => {}
       );
       const authToggleBtn = authRow.querySelector("button");
@@ -710,7 +717,7 @@
       actionsRow.appendChild(copyUrlBtn);
       box.appendChild(actionsRow);
 
-      updatePreview(initMeta.host, initMeta.port, pCfg.authRequired);
+      updatePreview(initMeta.host, initMeta.port, pCfg.authRequired !== false);
       box.appendChild(preview);
 
       box.appendChild(
@@ -865,15 +872,17 @@
       const lb = (pCfg.scrobblers && pCfg.scrobblers.listenbrainz) || {};
 
       const lastScrobble = getRuntimeStatus().lastScrobble;
+      const scrobBanner = el(
+        "div",
+        "pear-status-banner " + (lastScrobble && !lastScrobble.ok ? "pear-status-banner--error" : "pear-status-banner--ok")
+      );
+      scrobBanner.id = "pear-scrobble-status";
       if (lastScrobble && lastScrobble.message) {
-        box.appendChild(
-          el(
-            "div",
-            "pear-status-banner " + (lastScrobble.ok ? "pear-status-banner--ok" : "pear-status-banner--error"),
-            L("Последний скроббл: ", "Last scrobble: ") + lastScrobble.message
-          )
-        );
+        scrobBanner.textContent = L("Последний скроббл: ", "Last scrobble: ") + lastScrobble.message;
+      } else {
+        scrobBanner.style.display = "none";
       }
+      box.appendChild(scrobBanner);
 
       const pctField = el("div", "pear-field");
       const pctVal = Number(pCfg.scrobblePercentage || 50);
@@ -884,6 +893,7 @@
       pctIn.max = "100";
       pctIn.step = "5";
       pctIn.value = String(pctVal);
+      pctIn.setAttribute("aria-label", L("Порог скробблинга", "Scrobble Threshold"));
       pctIn.addEventListener("input", () => {
         pctLbl.textContent = L(`Порог скробблинга: ${pctIn.value}%`, `Scrobble Threshold: ${pctIn.value}%`);
       });
@@ -957,7 +967,9 @@
       oauthRow.appendChild(skBadge);
       box.appendChild(oauthRow);
 
-      box.appendChild(createLabeledToggle(L("Включить ListenBrainz", "ListenBrainz Enabled"), Boolean(lb.enabled), (v) => patchFn({ scrobblers: { listenbrainz: { enabled: v } } })));
+      const lbToggleRow = createLabeledToggle(L("Включить ListenBrainz", "ListenBrainz Enabled"), Boolean(lb.enabled), (v) => patchFn({ scrobblers: { listenbrainz: { enabled: v } } }));
+      const lbToggleBtn = lbToggleRow.querySelector("button.pear-toggle");
+      box.appendChild(lbToggleRow);
       const lbGrid = el("div", "pear-form-grid");
       const lbField = el("div", "pear-field");
       lbField.appendChild(el("span", "", L("Токен ListenBrainz", "ListenBrainz Token")));
@@ -966,7 +978,13 @@
       lbIn.placeholder = lb.hasToken ? L("Сохранено (введите для замены)", "Configured (type to replace)") : L("Вставьте токен", "Paste user token");
       lbIn.addEventListener("change", () => {
         const val = lbIn.value.trim();
-        if (val) patchFn({ scrobblers: { listenbrainz: { enabled: true, token: val } } });
+        if (val) {
+          if (lbToggleBtn) {
+            lbToggleBtn.classList.add("on");
+            lbToggleBtn.setAttribute("aria-checked", "true");
+          }
+          patchFn({ scrobblers: { listenbrainz: { enabled: true, token: val } } });
+        }
       });
       lbField.appendChild(lbIn);
       lbGrid.appendChild(lbField);
@@ -1078,13 +1096,23 @@
         (v) => patchFn({ autoOpenPanel: v })
       ));
       box.appendChild(createLabeledToggle(L("Показывать таймкоды [мм:сс]", "Show time codes [mm:ss]"), Boolean(pCfg.showTimeCodes), (v) => patchFn({ showTimeCodes: v })));
-      box.appendChild(createLabeledToggle(L("Показывать обычный текст, если нет синхронного", "Show plain lyrics fallback"), pCfg.showLyricsEvenIfInexact !== false, (v) => patchFn({ showLyricsEvenIfInexact: v })));
+      box.appendChild(createLabeledToggle(L("Показывать обычный текст, если нет синхронного", "Show plain lyrics fallback"), pCfg.showLyricsEvenIfInexact !== false, (v) => {
+        patchFn({ showLyricsEvenIfInexact: v });
+        if (state.ctrl && typeof state.ctrl.requestLyrics === "function") {
+          state.ctrl.requestLyrics();
+        }
+      }));
 
       const apiField = el("div", "pear-field");
       apiField.appendChild(el("span", "", L("URL сервера LRCLIB", "LRCLIB API URL")));
       const apiIn = el("input", "pear-input");
       apiIn.value = pCfg.apiURL || "https://lrclib.net";
-      apiIn.addEventListener("change", () => patchFn({ apiURL: apiIn.value.trim() || "https://lrclib.net" }));
+      apiIn.addEventListener("change", () => {
+        patchFn({ apiURL: apiIn.value.trim() || "https://lrclib.net" });
+        if (state.ctrl && typeof state.ctrl.requestLyrics === "function") {
+          state.ctrl.requestLyrics();
+        }
+      });
       apiField.appendChild(apiIn);
       box.appendChild(apiField);
       return box;
@@ -1164,6 +1192,7 @@
       outIn.max = "6000";
       outIn.step = "250";
       outIn.value = String(outMs);
+      outIn.setAttribute("aria-label", L("Затухание", "Fade Out"));
       outIn.addEventListener("input", () => { outLbl.textContent = L(`Затухание: ${(Number(outIn.value) / 1000).toFixed(1)} с`, `Fade Out: ${(Number(outIn.value) / 1000).toFixed(1)}s`); });
       outIn.addEventListener("change", () => patchFn({ fadeOutMs: Number(outIn.value) }));
       outField.appendChild(outLbl);
@@ -1178,6 +1207,7 @@
       inIn.max = "6000";
       inIn.step = "250";
       inIn.value = String(inMs);
+      inIn.setAttribute("aria-label", L("Нарастание", "Fade In"));
       inIn.addEventListener("input", () => { inLbl.textContent = L(`Нарастание: ${(Number(inIn.value) / 1000).toFixed(1)} с`, `Fade In: ${(Number(inIn.value) / 1000).toFixed(1)}s`); });
       inIn.addEventListener("change", () => patchFn({ fadeInMs: Number(inIn.value) }));
       inField.appendChild(inLbl);
@@ -1198,6 +1228,7 @@
       rateIn.max = "2.0";
       rateIn.step = "0.05";
       rateIn.value = String(rate);
+      rateIn.setAttribute("aria-label", L("Скорость воспроизведения", "Playback speed"));
       rateIn.addEventListener("input", () => {
         rateLbl.textContent = L(`Скорость: ${Number(rateIn.value).toFixed(2)}x`, `Speed: ${Number(rateIn.value).toFixed(2)}x`);
       });
@@ -1321,8 +1352,13 @@
       minField.appendChild(el("span", "", L("Минимальная длительность трека (сек)", "Min Track Duration (sec)")));
       const minIn = el("input", "pear-input");
       minIn.type = "number";
+      minIn.min = "30";
       minIn.value = String(pCfg.minDurationSecs || 300);
-      minIn.addEventListener("change", () => patchFn({ minDurationSecs: Math.max(30, Number(minIn.value) || 300) }));
+      minIn.addEventListener("change", () => {
+        const val = Math.max(30, Number(minIn.value) || 300);
+        minIn.value = String(val);
+        patchFn({ minDurationSecs: val });
+      });
       minField.appendChild(minIn);
       box.appendChild(minField);
       const clrBtn = el("button", "pear-btn", L("Очистить сохранённые позиции", "Clear Saved Positions"));
@@ -1355,7 +1391,10 @@
 
       const volIn = el("input", "pear-input");
       volIn.type = "number";
+      volIn.min = "0";
+      volIn.max = "100";
       volIn.placeholder = L("Громк. %", "Vol % (opt)");
+      volIn.setAttribute("aria-label", L("Громкость профиля %", "Profile volume %"));
       volIn.style.maxWidth = "110px";
 
       const saveBtn = el("button", "pear-btn pear-btn--primary", L("Сохранить профиль", "Save Profile"));
@@ -1369,9 +1408,11 @@
           if (Number.isFinite(parsedVol)) {
             entry.volume = Math.max(0, Math.min(100, parsedVol));
           }
+        } else {
+          entry.volume = null;
         }
         profiles[sid] = entry;
-        patchFn({ profiles });
+        patchFn({ profiles: { [sid]: entry } });
         renderBody();
       });
 
@@ -1460,6 +1501,7 @@
       boostIn.max = "12";
       boostIn.step = "1";
       boostIn.value = String(boostVal);
+      boostIn.setAttribute("aria-label", L("Макс. усиление", "Max Boost"));
       boostIn.addEventListener("input", () => { boostLbl.textContent = L(`Макс. усиление: +${boostIn.value} dB`, `Max Boost: +${boostIn.value} dB`); });
       boostIn.addEventListener("change", () => patchFn({ maxBoostDb: Number(boostIn.value) }));
       boostField.appendChild(boostLbl);
@@ -1475,8 +1517,14 @@
       minField.appendChild(el("span", "", L("Мин. время прослушивания (сек)", "Min Play Time (sec)")));
       const minIn = el("input", "pear-input");
       minIn.type = "number";
+      minIn.min = "5";
+      minIn.max = "120";
       minIn.value = String(pCfg.minPlaySecs || 20);
-      minIn.addEventListener("change", () => patchFn({ minPlaySecs: Math.max(5, Number(minIn.value) || 20) }));
+      minIn.addEventListener("change", () => {
+        const val = Math.max(5, Math.min(120, Math.round(Number(minIn.value) || 20)));
+        minIn.value = String(val);
+        patchFn({ minPlaySecs: val });
+      });
       minField.appendChild(minIn);
       box.appendChild(minField);
 
@@ -1514,7 +1562,6 @@
       renderHistoryListInto(histList, getRuntimeStatus().history);
       box.appendChild(histList);
 
-      sendIpc({ type: "requestHistory", query: state.histQuery || "", limit: 80 });
       return box;
     }
 
@@ -1621,6 +1668,7 @@
       slider.max = "20";
       slider.step = "1";
       slider.value = String(stepVal);
+      slider.setAttribute("aria-label", L("Шаг колеса мыши", "Wheel Step"));
       slider.addEventListener("input", () => {
         lbl.textContent = L(`Шаг колеса мыши: ${slider.value}%`, `Wheel Step: ${slider.value}%`);
       });
@@ -1757,8 +1805,15 @@
         cfgBtn.appendChild(el("span", "", t("settings.configure", L("Настроить", "Configure"))));
         cfgBtn.appendChild(createSvgIcon(ICONS.chevron, "pear-cfg-chevron"));
         cfgBtn.addEventListener("click", () => {
-          if (state.expandedPlugins.has(plugin.id)) state.expandedPlugins.delete(plugin.id);
-          else state.expandedPlugins.add(plugin.id);
+          const expanding = !state.expandedPlugins.has(plugin.id);
+          if (expanding) {
+            state.expandedPlugins.add(plugin.id);
+            if (plugin.id === "local-history") {
+              sendIpc({ type: "requestHistory", query: state.histQuery || "", limit: 80 });
+            }
+          } else {
+            state.expandedPlugins.delete(plugin.id);
+          }
           renderBody();
         });
         actions.appendChild(cfgBtn);
@@ -1767,8 +1822,14 @@
       const toggle = createToggle(enabled, (next) => {
         if (!state.bootstrap.config.plugins[plugin.id]) state.bootstrap.config.plugins[plugin.id] = {};
         state.bootstrap.config.plugins[plugin.id].enabled = next;
-        if (next && hasConfig) state.expandedPlugins.add(plugin.id);
-        else state.expandedPlugins.delete(plugin.id);
+        if (next && hasConfig) {
+          state.expandedPlugins.add(plugin.id);
+          if (plugin.id === "local-history") {
+            sendIpc({ type: "requestHistory", query: state.histQuery || "", limit: 80 });
+          }
+        } else {
+          state.expandedPlugins.delete(plugin.id);
+        }
         sendIpc({ type: "setPluginEnabled", plugin_id: plugin.id, enabled: next });
         renderBody();
       }, L("Переключить ", "Toggle ") + plugin.name);
@@ -2516,6 +2577,9 @@
       state.lastLang = bootstrap && bootstrap.lang;
     },
     open() {
+      if (typeof window.__PEAR_CLOSE_POPOVER__ === "function") {
+        window.__PEAR_CLOSE_POPOVER__();
+      }
       const rtStatus = getRuntimeStatus();
       if (rtStatus.miniPlayerActive) sendIpc({ type: "setMiniPlayer", enabled: false });
       if (rtStatus.pipModeActive) sendIpc({ type: "setPipMode", enabled: false });
@@ -2526,6 +2590,9 @@
       ensureModal();
       if (!state.overlay) return;
       renderBody(true);
+      if (state.activeTab === "plugins" && state.expandedPlugins.has("local-history")) {
+        sendIpc({ type: "requestHistory", query: state.histQuery || "", limit: 80 });
+      }
       state.overlay.classList.remove("hidden");
       const navSettingsBtn = document.getElementById("pear-open-settings-btn");
       if (navSettingsBtn) navSettingsBtn.classList.add("is-open");
@@ -2559,7 +2626,7 @@
       }
       state.lastFocused = null;
     },
-    refresh(nextBootstrap) {
+    refresh(nextBootstrap, force) {
       let langChanged = false;
       if (nextBootstrap && typeof nextBootstrap === "object") {
         if (nextBootstrap.lang && nextBootstrap.lang !== state.lastLang) {
@@ -2571,6 +2638,7 @@
       if (state.overlay && !state.overlay.classList.contains("hidden")) {
         const active = document.activeElement;
         if (
+          !force &&
           !langChanged &&
           active &&
           state.overlay.contains(active) &&
@@ -2598,6 +2666,29 @@
         mcpBanner.textContent = mcpSt.error
           ? L("Ошибка MCP-сервера: ", "MCP Server error: ") + mcpSt.error
           : (mcpSt.boundAddr ? L("Слушает http://", "Listening on http://") + mcpSt.boundAddr + "/mcp" : L("MCP-сервер остановлен", "MCP server stopped"));
+      }
+      const scBanner = document.getElementById("pear-shortcut-errors");
+      if (scBanner && runtimeStatus && Array.isArray(runtimeStatus.shortcutErrors)) {
+        const errs = runtimeStatus.shortcutErrors;
+        if (errs.length) {
+          scBanner.style.display = "";
+          scBanner.textContent = errs.map((e) => `${e.action} (${e.accelerator}): ${e.reason}`).join("; ");
+        } else {
+          scBanner.style.display = "none";
+          scBanner.textContent = "";
+        }
+      }
+      const scrobBanner = document.getElementById("pear-scrobble-status");
+      if (scrobBanner && runtimeStatus && "lastScrobble" in runtimeStatus) {
+        const ls = runtimeStatus.lastScrobble;
+        if (ls && ls.message) {
+          scrobBanner.style.display = "";
+          scrobBanner.className = "pear-status-banner " + (ls.ok ? "pear-status-banner--ok" : "pear-status-banner--error");
+          scrobBanner.textContent = L("Последний скроббл: ", "Last scrobble: ") + ls.message;
+        } else {
+          scrobBanner.style.display = "none";
+          scrobBanner.textContent = "";
+        }
       }
       if (state.activeTab === "about" && runtimeStatus && runtimeStatus.update) {
         renderBody();

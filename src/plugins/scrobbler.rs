@@ -93,7 +93,12 @@ pub fn lastfm_api_sig(params: &BTreeMap<String, String>, secret: &str) -> String
 }
 
 pub fn should_scrobble_media(song: &SongInfo, cfg: &ScrobblerConfig) -> bool {
-    if !song.is_valid() || !song.song_duration.is_finite() || song.song_duration < 30.0 {
+    if !song.is_valid()
+        || song.title.trim().is_empty()
+        || song.artist.trim().is_empty()
+        || !song.song_duration.is_finite()
+        || song.song_duration < 30.0
+    {
         return false;
     }
     if cfg.scrobble_other_media {
@@ -147,6 +152,9 @@ impl ScrobbleTracker {
 
     /// Advances play accumulation; returns true once when scrobble threshold is reached.
     pub fn on_position(&mut self, position: f64, song: &SongInfo, cfg: &ScrobblerConfig) -> bool {
+        if !position.is_finite() {
+            return false;
+        }
         if let Some(prev) = self.last_position
             && self.scrobbled
             && prev > 30.0
@@ -312,11 +320,21 @@ impl ScrobblerClient {
     }
 
     pub fn lastfm_auth_url(api_key: &str, token: &str) -> String {
+        Self::lastfm_auth_url_for_root(api_key, token, "https://ws.audioscrobbler.com/2.0/")
+    }
+
+    pub fn lastfm_auth_url_for_root(api_key: &str, token: &str, api_root: &str) -> String {
+        let base = url::Url::parse(api_root.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .filter(|h| matches!(h.as_str(), "libre.fm" | "turtle.libre.fm"))
+            .map(|_| "https://libre.fm/api/auth/")
+            .unwrap_or("https://www.last.fm/api/auth/");
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("api_key", api_key.trim())
             .append_pair("token", token.trim())
             .finish();
-        format!("https://www.last.fm/api/auth/?{query}")
+        format!("{base}?{query}")
     }
 
     pub async fn fetch_lastfm_auth_token(&self, lfm: &LastFmConfig) -> Result<String, String> {
@@ -418,7 +436,10 @@ impl ScrobblerClient {
         session_key: &str,
         timestamp: Option<u64>,
     ) -> (bool, String) {
-        if lfm.api_key.trim().is_empty() || lfm.secret.trim().is_empty() || session_key.trim().is_empty() {
+        let api_key = lfm.api_key.trim();
+        let secret = lfm.secret.trim();
+        let sk = session_key.trim();
+        if api_key.is_empty() || secret.is_empty() || sk.is_empty() {
             debug!("Skipping Last.fm {}: missing api_key, secret, or session_key", method);
             return (false, "Last.fm: missing credentials".to_string());
         }
@@ -428,10 +449,10 @@ impl ScrobblerClient {
             return (false, format!("Blocked disallowed Last.fm API URL: {}", lfm.api_root));
         }
         let mut params = BTreeMap::new();
-        params.insert("api_key".into(), lfm.api_key.clone());
+        params.insert("api_key".into(), api_key.to_string());
         params.insert("artist".into(), song.artist.clone());
         params.insert("method".into(), method.to_string());
-        params.insert("sk".into(), session_key.to_string());
+        params.insert("sk".into(), sk.to_string());
         params.insert("track".into(), song.title.clone());
         if let Some(album) = &song.album
             && !album.is_empty()
@@ -444,7 +465,7 @@ impl ScrobblerClient {
         if let Some(ts) = timestamp {
             params.insert("timestamp".into(), ts.to_string());
         }
-        let sig = lastfm_api_sig(&params, &lfm.secret);
+        let sig = lastfm_api_sig(&params, secret);
         params.insert("api_sig".into(), sig);
         params.insert("format".into(), "json".into());
 

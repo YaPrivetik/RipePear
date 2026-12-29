@@ -416,6 +416,7 @@ html.pear-theme-transitioning .pear-popover {
 }
 
 .pear-lyrics-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   padding: 12px 14px;
@@ -585,12 +586,21 @@ html.pear-transparent-player #player-bar-background.ytmusic-app-layout {
   background: var(--pear-transparent-bg) !important;
 }
 
-html.pear-unobtrusive-player ytmusic-player-bar {
+html.pear-unobtrusive-player {
+  --ytmusic-player-bar-height: 60px !important;
+}
+
+html.pear-unobtrusive-player ytmusic-player-bar,
+html.pear-unobtrusive-player #player-bar-background.ytmusic-app-layout {
   height: 60px !important;
 }
 
-html.pear-unobtrusive-player #pear-visualizer-canvas {
+html.pear-unobtrusive-player #pear-visualizer-canvas:not(.pear-viz-fui) {
   bottom: 60px;
+}
+
+html.pear-unobtrusive-player #pear-visualizer-canvas.pear-viz-fui {
+  bottom: 76px;
 }
 
 html.pear-hide-video #song-video,

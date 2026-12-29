@@ -239,8 +239,13 @@ pub fn issue_token(secret: &str, client_id: &str) -> String {
 
 fn check_auth(headers: &HeaderMap, state: &ApiState) -> Result<(), StatusCode> {
     let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
+    let effective_host = if cfg.hostname.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.hostname.as_str()
+    };
     let enforce =
-        cfg.auth_strategy != AuthStrategy::None || !crate::security::is_loopback_host(&cfg.hostname);
+        cfg.auth_strategy != AuthStrategy::None || !crate::security::is_loopback_host(effective_host);
     if !enforce {
         return Ok(());
     }
@@ -402,16 +407,18 @@ pub async fn serve_with_listener_graceful(
     listener: tokio::net::TcpListener,
     state: ApiState,
     headless: bool,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let app = build_router_with_options(state, headless);
+    let app = build_router_with_options(state, headless)
+        .layer(axum::Extension(shutdown_rx.clone()));
+    let mut http_shutdown = shutdown_rx;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            if *shutdown_rx.borrow() {
+            if *http_shutdown.borrow() {
                 return;
             }
-            while shutdown_rx.changed().await.is_ok() {
-                if *shutdown_rx.borrow() {
+            while http_shutdown.changed().await.is_ok() {
+                if *http_shutdown.borrow() {
                     break;
                 }
             }
@@ -436,7 +443,12 @@ async fn auth_client_handler(
 ) -> Result<Json<AuthResponse>, StatusCode> {
     reject_browser_origin(&headers)?;
     let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
-    if !crate::security::is_loopback_host(&cfg.hostname) {
+    let effective_host = if cfg.hostname.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.hostname.as_str()
+    };
+    if !crate::security::is_loopback_host(effective_host) {
         return Err(StatusCode::FORBIDDEN);
     }
     // Zero-interaction self-minting is disabled under AuthAtFirst; caller must already hold a valid token
@@ -834,16 +846,18 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     axum::Extension(ws_permits): axum::Extension<Arc<tokio::sync::Semaphore>>,
     axum::Extension(headless): axum::Extension<HeadlessFlag>,
+    shutdown_ext: Option<axum::Extension<tokio::sync::watch::Receiver<bool>>>,
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &state)?;
     let permit = ws_permits
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let shutdown_rx = shutdown_ext.map(|e| e.0);
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| handle_ws(socket, state, permit, headless.0)))
+        .on_upgrade(move |socket| handle_ws(socket, state, permit, headless.0, shutdown_rx)))
 }
 
 async fn handle_ws(
@@ -851,6 +865,7 @@ async fn handle_ws(
     state: Arc<ApiState>,
     _permit: tokio::sync::OwnedSemaphorePermit,
     headless: bool,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let snap = state.player.snapshot().await;
     if let Ok(initial) = serde_json::to_string(&serde_json::json!({
@@ -877,6 +892,25 @@ async fn handle_ws(
     ping_interval.tick().await;
     loop {
         tokio::select! {
+            _ = async {
+                if let Some(ref mut srx) = shutdown_rx {
+                    if *srx.borrow() {
+                        return;
+                    }
+                    while srx.changed().await.is_ok() {
+                        if *srx.borrow() {
+                            return;
+                        }
+                    }
+                }
+                std::future::pending::<()>().await;
+            } => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    socket.send(Message::Close(None)),
+                ).await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if !matches!(
                     tokio::time::timeout(

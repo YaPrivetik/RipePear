@@ -481,7 +481,11 @@ async fn outbound_integrations_and_lyrics_guards() {
         .is_err()
     );
 
-    let lyr = LyricsClient::new(http.clone());
+    let lyr = LyricsClient::with_provider_bases(
+        http.clone(),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    );
     assert!(
         lyr.fetch_lyrics(
             "dQw4w9WgXcQ",
@@ -521,6 +525,10 @@ async fn outbound_integrations_and_lyrics_guards() {
             get(|| async { Json(json!({ "plainLyrics": "Only plain text" })) }),
         )
         .route(
+            "/plain-miss/api/search/get/web",
+            get(|| async { Json(json!({ "result": { "songs": [] } })) }),
+        )
+        .route(
             "/err503/api/get",
             get({
                 let hits = Arc::clone(&hits);
@@ -546,7 +554,12 @@ async fn outbound_integrations_and_lyrics_guards() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let plain_res = lyr
+    let plain_lyr = LyricsClient::with_provider_bases(
+        http.clone(),
+        format!("http://{addr}/plain-miss"),
+        format!("http://{addr}/plain-miss"),
+    );
+    let plain_res = plain_lyr
         .fetch_lyrics(
             "vidPlain",
             "T",
@@ -1186,4 +1199,217 @@ async fn pass3_regressions_utf8_normalize_empty_dpapi_and_empty_host() {
         })
         .is_ok()
     );
+}
+
+#[tokio::test]
+async fn plugin_pass_regressions_backend_contracts() {
+    // 1. SharedPlayerState::update_song emits MetadataUpdated on duration enrichment (without resetting track)
+    let shared = SharedPlayerState::new();
+    let mut rx = shared.subscribe();
+    let song_v1 = SongInfo {
+        title: "Track One".into(),
+        artist: "Artist One".into(),
+        video_id: "vidEnrich01".into(),
+        song_duration: 0.0,
+        ..Default::default()
+    };
+    assert!(shared.update_song(song_v1.clone()).await);
+    assert!(matches!(rx.recv().await.unwrap(), ripepear::song_info::PlayerEvent::VideoChanged { .. }));
+    let mut song_enriched = song_v1;
+    song_enriched.song_duration = 210.0;
+    assert!(!shared.update_song(song_enriched).await);
+    assert!(matches!(rx.recv().await.unwrap(), ripepear::song_info::PlayerEvent::MetadataUpdated { song } if (song.song_duration - 210.0).abs() < 1e-6));
+
+    // 2. proxy::normalize_proxy_url + reqwest socks feature compiles and constructs proxy
+    assert_eq!(
+        ripepear::plugins::proxy::normalize_proxy_url("  127.0.0.1:8080  ").as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert!(ripepear::plugins::proxy::normalize_proxy_url("   ").is_none());
+    assert!(reqwest::Proxy::all("socks5://127.0.0.1:1080").is_ok());
+
+    // 3. SponsorBlock empty categories returns Ok(vec![]) immediately without hitting network
+    let sb = SponsorBlockClient::new(reqwest::Client::new());
+    let segs = sb
+        .fetch_segments(
+            "dQw4w9WgXcQ",
+            &SponsorBlockConfig {
+                enabled: true,
+                api_url: "https://evil.example".into(),
+                categories: Vec::new(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(segs.is_empty());
+
+    // 4. Scrobbler: Libre.fm auth URL, empty title/artist rejection, NaN position safety
+    let libre_auth = ScrobblerClient::lastfm_auth_url_for_root("key1", "tok1", "https://libre.fm/2.0/");
+    assert!(libre_auth.starts_with("https://libre.fm/api/auth/?"), "got {libre_auth}");
+    let scrob_cfg = ScrobblerConfig { enabled: true, ..Default::default() };
+    assert!(!ripepear::plugins::scrobbler::should_scrobble_media(
+        &SongInfo { video_id: "dQw4w9WgXcQ".into(), title: "   ".into(), artist: "Artist".into(), song_duration: 180.0, ..Default::default() },
+        &scrob_cfg
+    ));
+    let mut s_tracker = ripepear::plugins::scrobbler::ScrobbleTracker::default();
+    let valid_song = SongInfo { video_id: "dQw4w9WgXcQ".into(), title: "T".into(), artist: "A".into(), song_duration: 180.0, ..Default::default() };
+    s_tracker.on_track_changed("dQw4w9WgXcQ");
+    assert!(!s_tracker.on_position(f64::NAN, &valid_song, &scrob_cfg));
+
+    // 5. Shortcuts: MediaTrackNext / MediaTrackPrevious accepted
+    assert!(ripepear::plugins::shortcuts::parse_accelerator("MediaTrackNext").is_some());
+    assert!(ripepear::plugins::shortcuts::parse_accelerator("MediaTrackPrevious").is_some());
+
+    // 6. Notifications: urgency="high" sets duration="long"
+    let xml_high = ripepear::plugins::notifications::build_toast_xml_localized("T", "A", None, "high", false, "Next");
+    assert!(xml_high.contains(r#"duration="long""#), "xml={xml_high}");
+
+    // 7. LocalHistory: NaN position ignored safely
+    let mut h_tracker = ripepear::plugins::local_history::HistoryTracker::default();
+    let h_cfg = ripepear::plugins::local_history::LocalHistoryConfig { enabled: true, min_play_secs: 5, max_entries: 100 };
+    h_tracker.on_track_changed(&valid_song);
+    assert!(!h_tracker.on_position(f64::NAN, &valid_song, &h_cfg));
+
+    // 8. SyncedLyrics auto mode: plain-only LRCLIB does NOT block NetEase synced when show_lyrics_even_if_inexact=false
+    let app_lyr = Router::new()
+        .route("/api/get", get(|| async { Json(json!({ "plainLyrics": "Only plain text" })) }))
+        .route("/api/search/get/web", get(|| async { Json(json!({ "result": { "songs": [{ "id": 123 }] } })) }))
+        .route("/api/song/lyric", get(|| async { Json(json!({ "lrc": { "lyric": "[00:01.00]Synced NetEase" } })) }));
+    let lyr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lyr_addr = lyr_listener.local_addr().unwrap();
+    let lyr_srv = tokio::spawn(async move { let _ = axum::serve(lyr_listener, app_lyr).await; });
+    let lyr_base = format!("http://{lyr_addr}");
+    let lyr_client = LyricsClient::with_provider_bases(reqwest::Client::new(), lyr_base.clone(), lyr_base.clone());
+    let lyr_res = lyr_client
+        .fetch_lyrics(
+            "auto_fb",
+            "Track",
+            "Artist",
+            None,
+            180.0,
+            &SyncedLyricsConfig {
+                enabled: true,
+                source: "auto".into(),
+                show_lyrics_even_if_inexact: false,
+                api_url: lyr_base.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(lyr_res.synced, "expected synced fallback from NetEase, got {lyr_res:?}");
+    assert_eq!(lyr_res.source.as_deref(), Some("NetEase"));
+    lyr_srv.abort();
+
+    // 9. API server WS closes cleanly on shutdown_rx without waiting for abort
+    let api_dir = TempDir::new().unwrap();
+    let api_store = ConfigStore::load_from_dir(api_dir.path());
+    api_store.update(|c| {
+        c.set_plugin_config("api-server", &ApiServerConfig {
+            enabled: true,
+            hostname: "127.0.0.1".into(),
+            port: 0,
+            auth_strategy: AuthStrategy::None,
+            ..Default::default()
+        });
+    });
+    let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let api_state = ApiState { player: SharedPlayerState::new(), config_store: api_store, cmd_tx };
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_srv = tokio::spawn(async move {
+        let _ = api_server::serve_with_listener_graceful(api_listener, api_state, false, stop_rx).await;
+    });
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{api_addr}/api/v1/ws")).await.unwrap();
+    use futures_util::StreamExt;
+    let _first = ws_stream.next().await;
+    stop_tx.send_replace(true);
+    let closed_frame = tokio::time::timeout(Duration::from_millis(400), ws_stream.next()).await;
+    assert!(closed_frame.is_ok(), "WS did not receive Close frame promptly on shutdown");
+    assert!(tokio::time::timeout(Duration::from_millis(400), api_srv).await.is_ok());
+
+    // 10. MCP get_lyrics with explicit title must not inherit current_song's duration or videoId
+    let mcp_dir = TempDir::new().unwrap();
+    let mcp_store = ConfigStore::load_from_dir(mcp_dir.path());
+    mcp_store.update(|c| {
+        c.set_plugin_config("mcp-server", &McpServerConfig {
+            enabled: true,
+            hostname: "127.0.0.1".into(),
+            port: 0,
+            auth_required: false,
+            ..Default::default()
+        });
+        c.set_plugin_config("synced-lyrics", &SyncedLyricsConfig {
+            enabled: true,
+            source: "ytmusic".into(),
+            api_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        });
+    });
+    let captured_query = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let cap_clone = Arc::clone(&captured_query);
+    let app_mcp_lyr = Router::new()
+        .route("/api/get", get(move |axum::extract::RawQuery(q): axum::extract::RawQuery| {
+            let cap_clone = Arc::clone(&cap_clone);
+            async move {
+                *cap_clone.lock().await = q.unwrap_or_default();
+                Json(json!({ "syncedLyrics": "[00:01.00]Other track" }))
+            }
+        }));
+    let ml_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ml_addr = ml_listener.local_addr().unwrap();
+    let ml_srv = tokio::spawn(async move { let _ = axum::serve(ml_listener, app_mcp_lyr).await; });
+    mcp_store.update(|c| {
+        c.set_plugin_config("synced-lyrics", &SyncedLyricsConfig {
+            enabled: true,
+            source: "ytmusic".into(),
+            api_url: format!("http://{ml_addr}"),
+            ..Default::default()
+        });
+    });
+    let mcp_player = SharedPlayerState::new();
+    mcp_player.update_song(SongInfo {
+        title: "Current Song".into(),
+        artist: "Current Artist".into(),
+        video_id: "currVid1234".into(),
+        song_duration: 245.0,
+        ..Default::default()
+    }).await;
+    let (m_tx, _m_rx) = mpsc::channel(8);
+    let mcp_state = McpState::new(
+        mcp_player,
+        mcp_store,
+        m_tx.clone(),
+        reqwest::Client::new(),
+        LyricsClient::with_provider_bases(reqwest::Client::new(), format!("http://{ml_addr}"), format!("http://{ml_addr}")),
+        Arc::new(tokio::sync::Mutex::new(HistoryStore::load(mcp_dir.path().join("h.json")))),
+        mcp_server::BridgeRpcHub::new(m_tx, true),
+    );
+    let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let mcp_srv = tokio::spawn(async move { let _ = mcp_server::serve_with_listener(mcp_listener, mcp_state).await; });
+    let resp = reqwest::Client::new()
+        .post(format!("http://{mcp_addr}/mcp"))
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_lyrics", "arguments": { "title": "Other Song" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let q_str = captured_query.lock().await.clone();
+    assert!(!q_str.contains("duration="), "explicit title leaked current_song duration: {q_str}");
+    assert!(!q_str.contains("Current"), "explicit title leaked current_song artist: {q_str}");
+    assert_eq!(resp["result"]["structuredContent"]["videoId"], "");
+    assert_eq!(resp["result"]["structuredContent"]["synced"], true);
+    ml_srv.abort();
+    mcp_srv.abort();
 }

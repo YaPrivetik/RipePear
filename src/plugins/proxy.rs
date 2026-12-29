@@ -9,17 +9,22 @@ pub struct AuthProxyConfig {
     pub proxy: String,
 }
 
-/// Parses an HTTP/HTTPS/SOCKS5 proxy string into `wry::ProxyConfig`.
-pub fn parse_wry_proxy(raw: &str) -> Option<ProxyConfig> {
+/// Normalizes a proxy string by trimming whitespace and prepending `http://` when no scheme is present.
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = if trimmed.contains("://") {
-        trimmed.to_string()
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
     } else {
-        format!("http://{trimmed}")
-    };
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+/// Parses an HTTP/HTTPS/SOCKS5 proxy string into `wry::ProxyConfig`.
+pub fn parse_wry_proxy(raw: &str) -> Option<ProxyConfig> {
+    let normalized = normalize_proxy_url(raw)?;
     let parsed = Url::parse(&normalized).ok()?;
     if !parsed.username().is_empty() {
         tracing::warn!(
@@ -46,28 +51,25 @@ pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
             .timeout(std::time::Duration::from_secs(12))
     };
 
-    if let Some(raw) = proxy_raw {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let (safe_label, _) = crate::security::redact_proxy_url(trimmed);
-            match reqwest::Proxy::all(trimmed) {
-                Ok(proxy) => match base_builder().proxy(proxy).build() {
-                    Ok(client) => return client,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to build HTTP client with proxy '{}': {}; falling back to direct client",
-                            safe_label,
-                            e
-                        );
-                    }
-                },
+    if let Some(normalized) = proxy_raw.and_then(normalize_proxy_url) {
+        let (safe_label, _) = crate::security::redact_proxy_url(&normalized);
+        match reqwest::Proxy::all(&normalized) {
+            Ok(proxy) => match base_builder().proxy(proxy).build() {
+                Ok(client) => return client,
                 Err(e) => {
                     tracing::warn!(
-                        "Invalid proxy URL '{}': {}; falling back to direct client",
+                        "Failed to build HTTP client with proxy '{}': {}; falling back to direct client",
                         safe_label,
                         e
                     );
                 }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    "Invalid proxy URL '{}': {}; falling back to direct client",
+                    safe_label,
+                    e
+                );
             }
         }
     }

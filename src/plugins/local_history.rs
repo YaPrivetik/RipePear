@@ -92,6 +92,9 @@ impl HistoryTracker {
     }
 
     pub fn on_position(&mut self, position: f64, song: &SongInfo, cfg: &LocalHistoryConfig) -> bool {
+        if !position.is_finite() {
+            return false;
+        }
         if !cfg.enabled || !song.is_valid() {
             self.last_position = Some(position);
             return false;

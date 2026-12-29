@@ -324,6 +324,7 @@
     state.currentSong = song;
     if (changed) {
       state.queueDirty = true;
+      state.lastLikeState = "";
       const activeVideo = document.querySelector("video");
       if (activeVideo) {
         song.isPaused = Boolean(activeVideo.paused || activeVideo.ended);
@@ -953,6 +954,9 @@
         : raw;
       const vol = Math.round(Math.max(0, Math.min(1, linear)) * 100);
       postIpc({ type: "volumeUpdate", volume: { state: vol, isMuted: Boolean(video.muted) } });
+      if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onVolumeChanged === "function") {
+        window.__PEAR_PLUGINS__.onVolumeChanged(linear, Boolean(video.muted));
+      }
     });
     video.addEventListener("loadedmetadata", () => {
       scrapeDomSongInfo();
@@ -1390,9 +1394,6 @@
     }
     injectStyles();
     applyOptionsClasses();
-    hookVideoElement();
-    scrapeDomSongInfo();
-    syncPlayerControlsState();
 
     if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.init === "function") {
       window.__PEAR_PLUGINS__.init(state.bootstrap.config, window.__PEAR_CONTROL__);
@@ -1401,7 +1402,12 @@
       window.__PEAR_SETTINGS__.init(state.bootstrap, window.__PEAR_CONTROL__);
     }
 
+    hookVideoElement();
+    scrapeDomSongInfo();
+    syncPlayerControlsState();
+
     let domSyncTimer = null;
+    let navFollowupTimers = [];
     let activeObservers = [];
     let currentObserverMode = "none";
     let observedTargetsKey = "";
@@ -1556,9 +1562,23 @@
 
     attachDomObservers();
 
+    const clearNavFollowups = () => {
+      for (let i = 0; i < navFollowupTimers.length; i++) {
+        clearTimeout(navFollowupTimers[i]);
+      }
+      navFollowupTimers = [];
+    };
+
     const onSpaNav = () => {
       state.queueDirty = true;
-      scheduleDomSync(true);
+      clearNavFollowups();
+      for (const delay of [50, 350, 900]) {
+        const tid = setTimeout(() => {
+          navFollowupTimers = navFollowupTimers.filter((t) => t !== tid);
+          if (!document.hidden) runDomSync();
+        }, delay);
+        navFollowupTimers.push(tid);
+      }
     };
     window.addEventListener("yt-navigate-finish", onSpaNav);
     window.addEventListener("popstate", onSpaNav);
@@ -1571,6 +1591,7 @@
       }
       if (hidden) {
         disconnectDomObservers();
+        clearNavFollowups();
         if (domSyncTimer) {
           clearTimeout(domSyncTimer);
           domSyncTimer = null;

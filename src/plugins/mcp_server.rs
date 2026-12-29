@@ -305,7 +305,12 @@ async fn guard_host_and_origin(
 
 fn check_mcp_auth(headers: &HeaderMap, state: &McpState) -> Result<(), StatusCode> {
     let cfg: McpServerConfig = state.config_store.plugin_config("mcp-server");
-    let enforce = cfg.auth_required || !is_loopback_host(&cfg.hostname);
+    let effective_host = if cfg.hostname.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.hostname.as_str()
+    };
+    let enforce = cfg.auth_required || !is_loopback_host(effective_host);
     if !enforce {
         return Ok(());
     }
@@ -1390,37 +1395,66 @@ async fn execute_tool(name: &str, args: &Value, state: &Arc<McpState>) -> Value 
         }
         "get_lyrics" => {
             let snap = state.player.snapshot().await;
-            let title = args
+            let explicit_title = args
                 .get("title")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| snap.current_song.as_ref().map(|s| s.title.clone()))
-                .unwrap_or_default();
-            let artist = args
+                .map(ToString::to_string);
+            let explicit_artist = args
                 .get("artist")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .map(ToString::to_string)
-                .or_else(|| snap.current_song.as_ref().map(|s| s.artist.clone()))
-                .unwrap_or_default();
-            let video_id = args
+                .map(ToString::to_string);
+            let explicit_video_id = args
                 .get("video_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .map(ToString::to_string)
-                .or_else(|| snap.current_song.as_ref().map(|s| s.video_id.clone()))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let use_current_song = explicit_title.is_none()
+                || explicit_video_id.as_deref().is_some_and(|vid| {
+                    snap.current_song
+                        .as_ref()
+                        .is_some_and(|s| s.video_id == vid)
+                });
+            let title = explicit_title
+                .or_else(|| snap.current_song.as_ref().map(|s| s.title.clone()))
                 .unwrap_or_default();
-            let duration = snap
-                .current_song
-                .as_ref()
-                .map(|s| s.song_duration)
-                .unwrap_or(0.0);
+            let artist = explicit_artist
+                .or_else(|| {
+                    if use_current_song {
+                        snap.current_song.as_ref().map(|s| s.artist.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let video_id = explicit_video_id
+                .or_else(|| {
+                    if use_current_song {
+                        snap.current_song.as_ref().map(|s| s.video_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let duration = if use_current_song {
+                snap.current_song
+                    .as_ref()
+                    .map(|s| s.song_duration)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
             if title.is_empty() {
                 return tool_err("No current track playing and no 'title' provided");
             }
-            let lyr_cfg: SyncedLyricsConfig = state.config_store.get().plugin_config("synced-lyrics");
+            let mut lyr_cfg: SyncedLyricsConfig =
+                state.config_store.get().plugin_config("synced-lyrics");
+            if lyr_cfg.source.trim().eq_ignore_ascii_case("ytmusic") {
+                lyr_cfg.source = "auto".into();
+            }
             match state
                 .lyrics
                 .fetch_lyrics(&video_id, &title, &artist, None, duration, &lyr_cfg)
@@ -2654,122 +2688,141 @@ pub fn run_stdio_bridge(
             parsed.get("id").is_none() && parsed.get("method").is_some();
 
         let resp_line = rt.block_on(async {
-            let mut req = client
-                .post(&endpoint)
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .body(trimmed.to_string());
-            if let Some(ref tok) = token {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            }
-            if let Some(ref sid) = session_id {
-                req = req.header("Mcp-Session-Id", sid);
-            }
-            match req.send().await {
-                Ok(mut resp) => {
-                    if let Some(sid) = resp
-                        .headers()
-                        .get("mcp-session-id")
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        session_id = Some(sid.to_string());
+            let mut attempt = 0u8;
+            loop {
+                let mut req = client
+                    .post(&endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .body(trimmed.to_string());
+                if let Some(ref tok) = token {
+                    req = req.header("Authorization", format!("Bearer {tok}"));
+                }
+                if let Some(ref sid) = session_id {
+                    req = req.header("Mcp-Session-Id", sid);
+                }
+                match req.send().await {
+                    Ok(mut resp) => {
+                        if let Some(sid) = resp
+                            .headers()
+                            .get("mcp-session-id")
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            session_id = Some(sid.to_string());
+                        }
+                        let status = resp.status();
+                        if status == StatusCode::UNAUTHORIZED {
+                            let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
+                            let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
+                            let endpoint_is_loopback = url::Url::parse(&endpoint)
+                                .ok()
+                                .and_then(|u| u.host_str().map(is_loopback_host))
+                                .unwrap_or(false);
+                            if explicit_token.is_none()
+                                && endpoint_is_loopback
+                                && !fresh_cfg.secret.trim().is_empty()
+                            {
+                                let next_tok = issue_mcp_token(&fresh_cfg.secret);
+                                let changed = token.as_deref() != Some(next_tok.as_str());
+                                token = Some(next_tok);
+                                if changed && attempt == 0 {
+                                    attempt += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if status == StatusCode::NOT_FOUND && session_id.is_some() {
+                            session_id = None;
+                            if attempt == 0 {
+                                attempt += 1;
+                                continue;
+                            }
+                        }
+                        if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
+                            return None;
+                        }
+                        let mut buf = Vec::new();
+                        let mut truncated = false;
+                        loop {
+                            match resp.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    if buf.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&chunk);
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    if is_notification {
+                                        return None;
+                                    }
+                                    let err = jsonrpc_error(
+                                        req_id.unwrap_or(Value::Null),
+                                        -32000,
+                                        format!("RipePear MCP response read failed: {e}"),
+                                    );
+                                    return Some(err.to_string());
+                                }
+                            }
+                        }
+                        if truncated {
+                            if is_notification {
+                                return None;
+                            }
+                            let err = jsonrpc_error(
+                                req_id.unwrap_or(Value::Null),
+                                -32000,
+                                format!("RipePear MCP response exceeded {MAX_INNERTUBE_BYTES} bytes limit"),
+                            );
+                            return Some(err.to_string());
+                        }
+                        let text = String::from_utf8_lossy(&buf).into_owned();
+                        if !status.is_success() {
+                            if is_notification {
+                                return None;
+                            }
+                            let err = jsonrpc_error(
+                                req_id.unwrap_or(Value::Null),
+                                -32000,
+                                format!("RipePear MCP HTTP {status}: {text}"),
+                            );
+                            return Some(err.to_string());
+                        }
+                        return if text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(text)
+                        };
                     }
-                    let status = resp.status();
-                    if status == StatusCode::UNAUTHORIZED {
+                    Err(e) => {
                         let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
                         let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
-                        let endpoint_is_loopback = url::Url::parse(&endpoint)
-                            .ok()
-                            .and_then(|u| u.host_str().map(is_loopback_host))
-                            .unwrap_or(false);
-                        if explicit_token.is_none()
-                            && endpoint_is_loopback
-                            && !fresh_cfg.secret.trim().is_empty()
-                        {
-                            token = Some(issue_mcp_token(&fresh_cfg.secret));
-                        }
-                    }
-                    if status == StatusCode::NOT_FOUND && session_id.is_some() {
-                        session_id = None;
-                    }
-                    if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
-                        return None;
-                    }
-                    let mut buf = Vec::new();
-                    let mut truncated = false;
-                    loop {
-                        match resp.chunk().await {
-                            Ok(Some(chunk)) => {
-                                if buf.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
-                                    truncated = true;
-                                    break;
+                        if explicit_url.is_none() {
+                            let host = format_connect_url_host(&fresh_cfg.hostname);
+                            endpoint = format!("http://{host}:{}/mcp", fresh_cfg.port);
+                            if explicit_token.is_none() {
+                                if is_loopback_host(&fresh_cfg.hostname)
+                                    && !fresh_cfg.secret.trim().is_empty()
+                                {
+                                    token = Some(issue_mcp_token(&fresh_cfg.secret));
+                                } else {
+                                    token = None;
                                 }
-                                buf.extend_from_slice(&chunk);
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                if is_notification {
-                                    return None;
-                                }
-                                let err = jsonrpc_error(
-                                    req_id.unwrap_or(Value::Null),
-                                    -32000,
-                                    format!("RipePear MCP response read failed: {e}"),
-                                );
-                                return Some(err.to_string());
                             }
                         }
-                    }
-                    if truncated {
                         if is_notification {
                             return None;
                         }
                         let err = jsonrpc_error(
                             req_id.unwrap_or(Value::Null),
-                            -32000,
-                            format!("RipePear MCP response exceeded {MAX_INNERTUBE_BYTES} bytes limit"),
+                            -32001,
+                            format!(
+                                "Cannot reach RipePear MCP server at {endpoint} ({e}). Launch RipePear and enable the 'MCP Server' plugin in Settings."
+                            ),
                         );
                         return Some(err.to_string());
                     }
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    if !status.is_success() {
-                        if is_notification {
-                            return None;
-                        }
-                        let err = jsonrpc_error(
-                            req_id.unwrap_or(Value::Null),
-                            -32000,
-                            format!("RipePear MCP HTTP {status}: {text}"),
-                        );
-                        return Some(err.to_string());
-                    }
-                    if text.trim().is_empty() {
-                        None
-                    } else {
-                        Some(text)
-                    }
-                }
-                Err(e) => {
-                    let fresh = ConfigStore::load_readonly_from_dir(config_store.config_dir());
-                    let fresh_cfg: McpServerConfig = fresh.plugin_config("mcp-server");
-                    if explicit_url.is_none() {
-                        let host = format_connect_url_host(&fresh_cfg.hostname);
-                        endpoint = format!("http://{host}:{}/mcp", fresh_cfg.port);
-                        if explicit_token.is_none() && !is_loopback_host(&fresh_cfg.hostname) {
-                            token = None;
-                        }
-                    }
-                    if is_notification {
-                        return None;
-                    }
-                    let err = jsonrpc_error(
-                        req_id.unwrap_or(Value::Null),
-                        -32001,
-                        format!(
-                            "Cannot reach RipePear MCP server at {endpoint} ({e}). Launch RipePear and enable the 'MCP Server' plugin in Settings."
-                        ),
-                    );
-                    Some(err.to_string())
                 }
             }
         });

@@ -262,10 +262,10 @@ pub fn start_windows_session_monitor(
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, MSG, PBT_APMSUSPEND, PostQuitMessage,
-        RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
-        WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
-        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+        PBT_APMSUSPEND, PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
+        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::PCWSTR;
 
@@ -293,12 +293,17 @@ pub fn start_windows_session_monitor(
                 LRESULT(0)
             }
             WM_POWERBROADCAST => {
-                if wparam.0 as u32 == PBT_APMSUSPEND {
+                let ev = match wparam.0 as u32 {
+                    PBT_APMSUSPEND => Some(SessionEvent::LockedOrSuspended),
+                    PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => Some(SessionEvent::Unlocked),
+                    _ => None,
+                };
+                if let Some(e) = ev {
                     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
                         as *const tokio::sync::mpsc::Sender<SessionEvent>;
                     if !ptr.is_null() {
                         let tx = unsafe { &*ptr };
-                        let _ = tx.try_send(SessionEvent::LockedOrSuspended);
+                        let _ = tx.try_send(e);
                     }
                 }
                 LRESULT(1)

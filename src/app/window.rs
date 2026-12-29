@@ -76,6 +76,7 @@ enum WebViewSuspendState {
 struct TrayDietState {
     is_window_hidden: bool,
     is_playing: bool,
+    last_smtc_pos: Option<f64>,
     suspend_state: WebViewSuspendState,
     suspend_generation: u64,
     trim_generation: u64,
@@ -988,6 +989,7 @@ pub fn run(args: CliArgs) -> i32 {
     } else {
         None
     };
+    plugin_mgr.set_window_focused(start_visible);
 
     // WebView2 setup
     let themes = config_store.load_theme_css();
@@ -1203,6 +1205,7 @@ pub fn run(args: CliArgs) -> i32 {
                                 &mut diet,
                                 &proxy,
                             );
+                            plugin_mgr.set_window_focused(false);
                         } else {
                             run_cleanup(
                                 &mut cleanup_done,
@@ -1392,7 +1395,7 @@ pub fn run(args: CliArgs) -> i32 {
                             let js = format!(
                                 "if (window.__PEAR_CONTROL__) {{ window.__PEAR_CONTROL__.onDownloadFinished({ok}, {msg_js}, {vid_js}); }}"
                             );
-                            eval_ui_script_if_awake(&webview, &js, &mut diet, &proxy);
+                            eval_script_resuming(&webview, &js, &mut diet, &proxy);
                         }
                         BackendNotification::ApiServerStatus { bound_addr, error } => {
                             api_bound_addr = bound_addr;
@@ -1805,11 +1808,17 @@ pub fn run(args: CliArgs) -> i32 {
                     }
 
                     UserEvent::SyncMediaControls(snap) => {
+                        let enabled = config_store.read_with(|c| c.is_plugin_enabled("taskbar-mediacontrol"));
                         if let Some(mc) = media_controls.as_mut() {
-                            if let Some(song) = &snap.current_song {
-                                mc.update_song(song);
+                            if enabled {
+                                if let Some(song) = &snap.current_song {
+                                    mc.update_song(song);
+                                }
+                                mc.update_playback(snap.is_playing, snap.elapsed_seconds);
+                                diet.last_smtc_pos = Some(snap.elapsed_seconds);
+                            } else {
+                                mc.set_stopped();
                             }
-                            mc.update_playback(snap.is_playing, snap.elapsed_seconds);
                         }
                     }
 
@@ -1960,8 +1969,12 @@ fn handle_frontend_message(
                     schedule_suspend_if_idle(diet, proxy);
                 }
             }
-            if let Some(mc) = media_controls.as_mut() {
+            if config_store.read_with(|c| c.is_plugin_enabled("taskbar-mediacontrol"))
+                && let Some(mc) = media_controls.as_mut()
+            {
                 mc.update_song(&song);
+                mc.update_playback(!song.is_paused.unwrap_or(false), song.elapsed_seconds);
+                diet.last_smtc_pos = Some(song.elapsed_seconds);
             }
             let title_base = config_store.read_with(base_window_title);
             if !clean_title.is_empty() {
@@ -1972,6 +1985,16 @@ fn handle_frontend_message(
             }
         }
         FrontendMessage::TimeUpdate { elapsed } => {
+            if elapsed.is_finite() {
+                let jumped = diet.last_smtc_pos.is_some_and(|p| (elapsed - p).abs() > 3.0);
+                diet.last_smtc_pos = Some(elapsed);
+                if jumped
+                    && config_store.read_with(|c| c.is_plugin_enabled("taskbar-mediacontrol"))
+                    && let Some(mc) = media_controls.as_mut()
+                {
+                    mc.update_playback(diet.is_playing, elapsed);
+                }
+            }
             let _ = state_tx.try_send(PlayerStateUpdateMsg::Position(elapsed));
         }
         FrontendMessage::PlaybackStateUpdate { is_playing, elapsed } => {
@@ -1985,7 +2008,14 @@ fn handle_frontend_message(
             } else if diet.is_window_hidden && !smoke_test {
                 schedule_suspend_if_idle(diet, proxy);
             }
-            if let Some(mc) = media_controls.as_mut() {
+            if let Some(pos) = elapsed
+                && pos.is_finite()
+            {
+                diet.last_smtc_pos = Some(pos);
+            }
+            if config_store.read_with(|c| c.is_plugin_enabled("taskbar-mediacontrol"))
+                && let Some(mc) = media_controls.as_mut()
+            {
                 mc.update_playback(is_playing, elapsed.unwrap_or(0.0));
             }
             if state_tx
@@ -2075,7 +2105,7 @@ fn handle_frontend_message(
             }
             let Some(safe_patch) = sanitize_plugin_config_patch(&plugin_id, &patch, config_store) else {
                 warn!("Rejected unsafe UpdatePluginConfig patch for plugin_id: {}", plugin_id);
-                sync_frontend_config(webview, config_store, diet, proxy);
+                sync_frontend_config_force(webview, config_store, diet, proxy);
                 let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
                 let msg = if lang == Language::Ru {
                     "Изменение отклонено политикой безопасности"
@@ -2514,8 +2544,7 @@ fn sanitize_plugin_config_patch(
             obj.remove("authRequired");
             if let Some(host_val) = obj.get("hostname").and_then(|v| v.as_str()) {
                 let h = host_val.trim();
-                let allowed = matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]");
-                if !allowed {
+                if !crate::security::is_loopback_host(h) {
                     return None;
                 }
             }
@@ -2677,15 +2706,16 @@ fn on_plugin_config_changed(
         if cfg.is_plugin_enabled("taskbar-mediacontrol") {
             if media_controls.is_none() {
                 *media_controls = Some(OsMediaControls::new(raw_hwnd(window), cmd_tx.clone()));
-                let player = plugin_mgr.player.clone();
-                let p = proxy.clone();
-                tokio::spawn(async move {
-                    let snap = player.snapshot().await;
-                    let _ = p.send_event(UserEvent::SyncMediaControls(Box::new(snap)));
-                });
             }
-        } else if let Some(mut mc) = media_controls.take() {
-            mc.detach();
+            let player = plugin_mgr.player.clone();
+            let p = proxy.clone();
+            tokio::spawn(async move {
+                let snap = player.snapshot().await;
+                let _ = p.send_event(UserEvent::SyncMediaControls(Box::new(snap)));
+            });
+        } else if let Some(mc) = media_controls.as_mut() {
+            // Keep single OsMediaControls instance to avoid souvlaki 0.9 handler leak on repeated recreate.
+            mc.set_stopped();
         }
     } else if plugin_id == "mini-player"
         && !cfg.is_plugin_enabled("mini-player")
@@ -3198,6 +3228,19 @@ fn sync_frontend_config(
     let cfg = config_store.get();
     let themes = diet.load_themes_cached(config_store);
     let js = frontend::build_sync_state_js(&cfg, &themes);
+    let _ = eval_script_resuming(webview, &js, diet, proxy);
+}
+
+fn sync_frontend_config_force(
+    webview: &wry::WebView,
+    config_store: &ConfigStore,
+    diet: &mut TrayDietState,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    let cfg = config_store.get();
+    let themes = diet.load_themes_cached(config_store);
+    let mut js = frontend::build_sync_state_js(&cfg, &themes);
+    js.push_str("\nif (window.__PEAR_SETTINGS__ && window.__PEAR_SETTINGS__.refresh) window.__PEAR_SETTINGS__.refresh(window.__PEAR_BOOTSTRAP__, true);");
     let _ = eval_script_resuming(webview, &js, diet, proxy);
 }
 

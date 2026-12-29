@@ -110,7 +110,7 @@ impl SponsorBlockClient {
         cfg: &SponsorBlockConfig,
     ) -> Result<Vec<MergedSegment>, String> {
         let vid = video_id.trim();
-        if vid.is_empty() {
+        if vid.is_empty() || cfg.categories.is_empty() {
             return Ok(Vec::new());
         }
 

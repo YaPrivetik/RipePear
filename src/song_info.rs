@@ -133,6 +133,9 @@ pub enum PlayerEvent {
     VideoChanged {
         song: Box<SongInfo>,
     },
+    MetadataUpdated {
+        song: Box<SongInfo>,
+    },
     PlayerStateChanged {
         #[serde(rename = "isPlaying")]
         is_playing: bool,
@@ -239,6 +242,14 @@ impl SharedPlayerState {
                     || prev.title != song.title
                     || prev.artist != song.artist
             });
+        let metadata_enriched = !changed
+            && guard.current_song.as_ref().is_some_and(|prev| {
+                (prev.song_duration <= 0.0 && song.song_duration > 0.0 && song.song_duration.is_finite())
+                    || (prev.album.is_none()
+                        && song.album.as_deref().is_some_and(|a| !a.trim().is_empty()))
+                    || (prev.image_src.is_none()
+                        && song.image_src.as_deref().is_some_and(|u| !u.trim().is_empty()))
+            });
 
         if let Some(paused) = song.is_paused {
             guard.is_playing = !paused;
@@ -260,6 +271,10 @@ impl SharedPlayerState {
             let _ = self
                 .events_tx
                 .send(PlayerEvent::VideoChanged { song: Box::new(song) });
+        } else if metadata_enriched {
+            let _ = self
+                .events_tx
+                .send(PlayerEvent::MetadataUpdated { song: Box::new(song) });
         }
         changed
     }

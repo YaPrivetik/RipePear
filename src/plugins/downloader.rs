@@ -175,6 +175,22 @@ pub async fn download_with_yt_dlp_progress<F>(
     title: &str,
     artist: &str,
     cfg: &DownloaderConfig,
+    cancel_rx: watch::Receiver<bool>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(f32, &str),
+{
+    download_with_yt_dlp_progress_proxied(video_id, title, artist, cfg, None, cancel_rx, on_progress)
+        .await
+}
+
+pub async fn download_with_yt_dlp_progress_proxied<F>(
+    video_id: &str,
+    title: &str,
+    artist: &str,
+    cfg: &DownloaderConfig,
+    proxy_raw: Option<&str>,
     mut cancel_rx: watch::Receiver<bool>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
@@ -244,9 +260,14 @@ where
         .arg("--audio-format")
         .arg(fmt)
         .arg("--audio-quality")
-        .arg(quality)
-        .arg("--embed-thumbnail")
-        .arg("--add-metadata")
+        .arg(quality);
+    if fmt != "wav" {
+        cmd.arg("--embed-thumbnail");
+    }
+    if let Some(proxy_url) = proxy_raw.and_then(crate::plugins::proxy::normalize_proxy_url) {
+        cmd.arg("--proxy").arg(proxy_url);
+    }
+    cmd.arg("--add-metadata")
         .arg("-P")
         .arg(folder.as_os_str())
         .arg("-o")
@@ -290,6 +311,7 @@ where
     let mut stdout_reader = stdout_pipe.map(BufReader::new);
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let mut cancel_open = true;
 
     let status = loop {
         tokio::select! {
@@ -299,12 +321,18 @@ where
                 let _ = child.wait().await;
                 return Err("yt-dlp timed out after 10 minutes".to_string());
             }
-            res = cancel_rx.changed() => {
-                if res.is_ok() && *cancel_rx.borrow() {
-                    let _ = child.kill().await;
-                    stderr_task.abort();
-                    let _ = child.wait().await;
-                    return Err("Download cancelled".to_string());
+            res = cancel_rx.changed(), if cancel_open => {
+                match res {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        let _ = child.kill().await;
+                        stderr_task.abort();
+                        let _ = child.wait().await;
+                        return Err("Download cancelled".to_string());
+                    }
+                    Ok(()) => {}
+                    Err(_) => {
+                        cancel_open = false;
+                    }
                 }
             }
             read_res = async {

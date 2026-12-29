@@ -410,7 +410,7 @@ pub fn catalog() -> &'static [PluginDescriptor] {
             name: "Scrobbler (Last.fm / ListenBrainz)",
             name_ru: "Скробблер (Last.fm / ListenBrainz)",
             description: "Scrobbles played tracks to Last.fm and ListenBrainz.",
-            description_ru: "Отправляет историю прослушиваний в Last.fm, Libre.fm, ListenBrainz или Maloja.",
+            description_ru: "Отправляет историю прослушиваний в Last.fm, Libre.fm или ListenBrainz.",
             category: PluginCategory::Integrations,
             runtime: PluginRuntime::Backend,
             default_enabled: false,

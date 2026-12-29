@@ -124,8 +124,8 @@ fn parse_key_code(token: &str) -> Option<Code> {
         "up" | "arrowup" => Code::ArrowUp,
         "down" | "arrowdown" => Code::ArrowDown,
         "mediaplaypause" => Code::MediaPlayPause,
-        "medianexttrack" => Code::MediaTrackNext,
-        "mediaprevioustrack" => Code::MediaTrackPrevious,
+        "medianexttrack" | "mediatracknext" => Code::MediaTrackNext,
+        "mediaprevioustrack" | "mediatrackprevious" => Code::MediaTrackPrevious,
         "mediastop" => Code::MediaStop,
         _ => return None,
     };
@@ -309,13 +309,30 @@ impl OsMediaControls {
         } else {
             None
         };
-        let _ = c.set_metadata(MediaMetadata {
+        let cover_url = song
+            .image_src
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| {
+                !u.is_empty()
+                    && (u.starts_with("http://") || u.starts_with("https://"))
+            });
+        let res = c.set_metadata(MediaMetadata {
             title: Some(&song.title),
             artist: Some(&song.artist),
             album: song.album.as_deref(),
-            cover_url: song.image_src.as_deref(),
+            cover_url,
             duration,
         });
+        if res.is_err() && cover_url.is_some() {
+            let _ = c.set_metadata(MediaMetadata {
+                title: Some(&song.title),
+                artist: Some(&song.artist),
+                album: song.album.as_deref(),
+                cover_url: None,
+                duration,
+            });
+        }
     }
 
     pub fn update_playback(&mut self, is_playing: bool, elapsed_secs: f64) {
@@ -329,6 +346,12 @@ impl OsMediaControls {
             MediaPlayback::Paused { progress }
         };
         let _ = c.set_playback(pb);
+    }
+
+    pub fn set_stopped(&mut self) {
+        if let Some(c) = self.controls.as_mut() {
+            let _ = c.set_playback(MediaPlayback::Stopped);
+        }
     }
 
     pub fn detach(&mut self) {

@@ -95,6 +95,7 @@
       activePopoverOwner = "";
     }
   }
+  window.__PEAR_CLOSE_POPOVER__ = closePopover;
 
   document.addEventListener("click", (e) => {
     const targetEl = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
@@ -177,6 +178,7 @@
   }
 
   function startSleepCountdown(minutes) {
+    if (!isEnabled("sleep-timer")) return;
     stopSleepTimer(true);
     const mins = Math.max(1, Math.min(480, Number(minutes) || 30));
     sleepState.mode = "countdown";
@@ -229,6 +231,7 @@
   }
 
   function startSleepEndOfTrack() {
+    if (!isEnabled("sleep-timer")) return;
     stopSleepTimer(true);
     sleepState.mode = "end-of-track";
     sleepState.lastPillText = L("Конец", "End");
@@ -283,7 +286,7 @@
       const row = el("div", "pear-mini-row");
       const art = el("img", "pear-mini-art");
       art.id = "pear-mini-art";
-      art.alt = "Album art";
+      art.alt = L("Обложка альбома", "Album art");
       art.onerror = () => { art.style.opacity = "0"; };
       art.onload = () => { art.style.opacity = "1"; };
 
@@ -342,7 +345,7 @@
       seek.min = "0";
       seek.max = "100";
       seek.value = "0";
-      seek.setAttribute("aria-label", "Track position");
+      seek.setAttribute("aria-label", L("Позиция трека", "Track position"));
       seek.addEventListener("input", () => {
         const v = document.querySelector("video");
         if (v && Number.isFinite(v.duration) && v.duration > 0) {
@@ -356,7 +359,7 @@
       vol.type = "range";
       vol.min = "0";
       vol.max = "100";
-      vol.setAttribute("aria-label", "Volume");
+      vol.setAttribute("aria-label", L("Громкость", "Volume"));
       vol.addEventListener("input", () => {
         if (ctrl) ctrl.setVolume(Number(vol.value));
       });
@@ -413,6 +416,18 @@
           ? plugins.invertVolumeCurve(v.volume || 0)
           : (v.volume || 0);
         vol.value = String(Math.round(Math.max(0, Math.min(1, lin)) * 100));
+      }
+      const seekEl = document.getElementById("pear-mini-seek");
+      const curEl = document.getElementById("pear-mini-cur");
+      const durEl = document.getElementById("pear-mini-dur");
+      if (seekEl && Number.isFinite(v.duration) && v.duration > 0) {
+        seekEl.value = String(Math.round(((v.currentTime || 0) / v.duration) * 100));
+        if (curEl) curEl.textContent = formatTime(v.currentTime || 0);
+        if (durEl) durEl.textContent = formatTime(v.duration);
+      } else {
+        if (seekEl) seekEl.value = "0";
+        if (curEl) curEl.textContent = "00:00";
+        if (durEl) durEl.textContent = "00:00";
       }
     }
   }
@@ -494,10 +509,12 @@
   // 4. Audio Profiles per Device
   // =========================================================================
   let lastAppliedProfileSig = "";
+  let pendingProfileVolume = null;
 
   function applyAudioProfileForActiveDevice(force) {
     if (!isEnabled("audio-profiles")) {
       lastAppliedProfileSig = "";
+      pendingProfileVolume = null;
       return;
     }
     const cfg = pCfg("audio-profiles");
@@ -506,6 +523,7 @@
     const prof = profiles[sinkId];
     if (!prof) {
       lastAppliedProfileSig = "";
+      pendingProfileVolume = null;
       return;
     }
     const sig = `${sinkId}:${JSON.stringify(prof)}`;
@@ -518,15 +536,24 @@
     const bands = Array.isArray(prof.bands) ? prof.bands : (presets[prof.preset] || null);
 
     if (bands && plugins && typeof plugins.setEqualizerLive === "function") {
-      plugins.setEqualizerLive(bands, Number(prof.preampDb || 0));
+      const hasPreamp = typeof prof.preampDb === "number" && Number.isFinite(prof.preampDb);
+      const eqPatch = { enabled: true, bands, preset: prof.preset || "" };
+      if (hasPreamp) eqPatch.preampDb = prof.preampDb;
+      plugins.setEqualizerLive(bands, hasPreamp ? prof.preampDb : undefined);
       sendIpc({
         type: "updatePluginConfig",
         plugin_id: "equalizer",
-        patch: { enabled: true, bands, preampDb: Number(prof.preampDb || 0), preset: prof.preset || "" },
+        patch: eqPatch,
       });
     }
     if (typeof prof.volume === "number" && Number.isFinite(prof.volume) && ctrl) {
-      ctrl.setVolume(Math.max(0, Math.min(100, prof.volume)));
+      const clampedVol = Math.max(0, Math.min(100, prof.volume));
+      if (document.querySelector("video")) {
+        pendingProfileVolume = null;
+        ctrl.setVolume(clampedVol);
+      } else {
+        pendingProfileVolume = clampedVol;
+      }
     }
     if (ctrl) ctrl.showToast(L(`Применён профиль: ${prof.label || prof.preset || "Устройство"}`, `Audio profile applied: ${prof.label || prof.preset || "Device"}`), 2000);
   }
@@ -538,45 +565,75 @@
     overlay: null,
     selectedIdx: 0,
     filtered: [],
+    lastFocused: null,
   };
+
+  const EQ_PRESET_LABELS_RU = {
+    Flat: "Ровно",
+    "Bass Boost": "Больше баса",
+    Vocal: "Вокал",
+    Rock: "Рок",
+    Electronic: "Электроника",
+    "Late Night": "Ночной режим",
+  };
+
+  function catLabel(cat) {
+    switch (cat) {
+      case "core-ui": return L("Интерфейс", "Core & UI");
+      case "audio-playback": return L("Звук", "Audio");
+      case "integrations": return L("Интеграции", "Integrations");
+      case "privacy-performance": return L("Приватность", "Privacy");
+      default: return cat || "";
+    }
+  }
 
   function buildPaletteCommands() {
     const ctrl = getCtrl();
     const rt = getRuntime();
     const cmds = [
-      { label: L("Плеер: Пауза / Воспроизведение", "Playback: Play / Pause"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.togglePlay() },
-      { label: L("Плеер: Следующий трек", "Playback: Next Track"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.next() },
-      { label: L("Плеер: Предыдущий трек", "Playback: Previous Track"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.previous() },
-      { label: L("Плеер: Лайк текущему треку", "Playback: Like Current Track"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.like() },
-      { label: L("Плеер: Перемешать", "Playback: Shuffle"), hint: L("Действие", "Action"), run: () => ctrl && ctrl.shuffle() },
-      { label: L("Открыть настройки RipePear", "Open RipePear Settings"), hint: "Ctrl+,", run: () => ctrl && ctrl.openSettings() },
-      {
+      { label: L("Плеер: Пауза / Воспроизведение", "Playback: Play / Pause"), hint: L("Действие", "Action"), searchKey: "play pause toggle", run: () => ctrl && ctrl.togglePlay() },
+      { label: L("Плеер: Следующий трек", "Playback: Next Track"), hint: L("Действие", "Action"), searchKey: "next skip", run: () => ctrl && ctrl.next() },
+      { label: L("Плеер: Предыдущий трек", "Playback: Previous Track"), hint: L("Действие", "Action"), searchKey: "previous prev", run: () => ctrl && ctrl.previous() },
+      { label: L("Плеер: Лайк текущему треку", "Playback: Like Current Track"), hint: L("Действие", "Action"), searchKey: "like thumb", run: () => ctrl && ctrl.like() },
+      { label: L("Плеер: Перемешать", "Playback: Shuffle"), hint: L("Действие", "Action"), searchKey: "shuffle", run: () => ctrl && ctrl.shuffle() },
+      { label: L("Открыть настройки RipePear", "Open RipePear Settings"), hint: "Ctrl+,", searchKey: "settings options", run: () => ctrl && ctrl.openSettings() },
+    ];
+
+    if (isEnabled("mini-player")) {
+      cmds.push({
         label: L("Мини-плеер: переключить компактный режим", "Mini Player: Toggle Compact Mode"),
         hint: L("Окно", "Window"),
+        searchKey: "mini player compact",
         run: () => {
           const st = ctrl && ctrl.getState ? ctrl.getState() : null;
           const cur = Boolean(st && st.runtimeStatus && st.runtimeStatus.miniPlayerActive);
           sendIpc({ type: "setMiniPlayer", enabled: !cur });
         },
-      },
-      { label: L("Таймер сна: 15 минут", "Sleep Timer: 15 minutes"), hint: L("Таймер", "Timer"), run: () => startSleepCountdown(15) },
-      { label: L("Таймер сна: 30 минут", "Sleep Timer: 30 minutes"), hint: L("Таймер", "Timer"), run: () => startSleepCountdown(30) },
-      { label: L("Таймер сна: до конца трека", "Sleep Timer: End of track"), hint: L("Таймер", "Timer"), run: () => startSleepEndOfTrack() },
-      { label: L("Таймер сна: отменить", "Sleep Timer: Cancel"), hint: L("Таймер", "Timer"), run: () => stopSleepTimer(true) },
-    ];
+      });
+    }
+    if (isEnabled("sleep-timer")) {
+      cmds.push(
+        { label: L("Таймер сна: 15 минут", "Sleep Timer: 15 minutes"), hint: L("Таймер", "Timer"), searchKey: "sleep timer 15", run: () => startSleepCountdown(15) },
+        { label: L("Таймер сна: 30 минут", "Sleep Timer: 30 minutes"), hint: L("Таймер", "Timer"), searchKey: "sleep timer 30", run: () => startSleepCountdown(30) },
+        { label: L("Таймер сна: до конца трека", "Sleep Timer: End of track"), hint: L("Таймер", "Timer"), searchKey: "sleep timer end", run: () => startSleepEndOfTrack() },
+        { label: L("Таймер сна: отменить", "Sleep Timer: Cancel"), hint: L("Таймер", "Timer"), searchKey: "sleep timer cancel", run: () => stopSleepTimer(true) }
+      );
+    }
 
     const presets = window.__PEAR_EQ_PRESETS__ || {};
     for (const [name, bands] of Object.entries(presets)) {
+      const disp = isRu() ? (EQ_PRESET_LABELS_RU[name] || name) : name;
       cmds.push({
-        label: L(`Пресет эквалайзера: ${name}`, `Equalizer Preset: ${name}`),
+        label: L(`Пресет эквалайзера: ${disp}`, `Equalizer Preset: ${disp}`),
         hint: "EQ",
+        searchKey: `eq equalizer preset ${name}`,
         run: () => {
           sendIpc({
             type: "updatePluginConfig",
             plugin_id: "equalizer",
             patch: { enabled: true, preset: name, bands },
           });
-          if (ctrl) ctrl.showToast(L(`Пресет EQ: ${name}`, `EQ Preset: ${name}`), 1800);
+          if (ctrl) ctrl.showToast(L(`Пресет EQ: ${disp}`, `EQ Preset: ${disp}`), 1800);
         },
       });
     }
@@ -587,7 +644,8 @@
       const enabled = Boolean(rt && rt.config && rt.config.plugins && rt.config.plugins[p.id] && rt.config.plugins[p.id].enabled);
       cmds.push({
         label: `${enabled ? L("Выключить", "Disable") : L("Включить", "Enable")}: ${p.name}`,
-        hint: p.category,
+        hint: catLabel(p.category),
+        searchKey: `${p.id || ""} ${p.nameEn || ""} ${p.category || ""}`,
         run: () => {
           sendIpc({ type: "setPluginEnabled", plugin_id: p.id, enabled: !enabled });
           if (ctrl) ctrl.showToast(`${p.name}: ${!enabled ? L("вкл", "enabled") : L("выкл", "disabled")}`, 1800);
@@ -598,8 +656,12 @@
   }
 
   function closeCommandPalette() {
-    if (paletteState.overlay) {
+    if (paletteState.overlay && !paletteState.overlay.classList.contains("hidden")) {
       paletteState.overlay.classList.add("hidden");
+      if (paletteState.lastFocused && typeof paletteState.lastFocused.focus === "function" && paletteState.lastFocused.isConnected) {
+        try { paletteState.lastFocused.focus({ preventScroll: true }); } catch (_) {}
+      }
+      paletteState.lastFocused = null;
     }
   }
 
@@ -608,7 +670,12 @@
     clearChildren(listEl);
     const q = (query || "").trim().toLowerCase();
     const all = buildPaletteCommands();
-    paletteState.filtered = all.filter((c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q)).slice(0, 30);
+    paletteState.filtered = all.filter((c) => {
+      if (!q) return true;
+      return c.label.toLowerCase().includes(q)
+        || c.hint.toLowerCase().includes(q)
+        || (c.searchKey && c.searchKey.toLowerCase().includes(q));
+    }).slice(0, 30);
     if (paletteState.selectedIdx >= paletteState.filtered.length) {
       paletteState.selectedIdx = Math.max(0, paletteState.filtered.length - 1);
     }
@@ -669,6 +736,9 @@
         }
       }, { passive: false });
       const box = el("div", "pear-cmd-box");
+      box.setAttribute("role", "dialog");
+      box.setAttribute("aria-modal", "true");
+      box.setAttribute("aria-label", L("Палитра команд", "Command Palette"));
       const input = el("input", "pear-input pear-cmd-input");
       input.placeholder = L("Введите команду, пресет или плагин...", "Type a command, preset, or plugin...");
       input.setAttribute("aria-label", L("Поиск команд", "Command palette search"));
@@ -680,6 +750,26 @@
       });
       box.addEventListener("keydown", (e) => {
         e.stopPropagation();
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.code === "KeyK" || (e.key || "").toLowerCase() === "k")) {
+          e.preventDefault();
+          closeCommandPalette();
+          return;
+        }
+        if (e.key === "Tab") {
+          const focusables = Array.from(box.querySelectorAll("input, button:not([disabled])")).filter((n) => n.offsetParent !== null);
+          if (focusables.length) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+          return;
+        }
         if (e.key === "Escape") {
           e.preventDefault();
           closeCommandPalette();
@@ -711,16 +801,24 @@
       document.body.appendChild(overlay);
       paletteState.overlay = overlay;
     }
+    closePopover();
     if (window.__PEAR_SETTINGS__ && typeof window.__PEAR_SETTINGS__.close === "function") {
       const settingsOverlay = document.getElementById("pear-settings-overlay");
       if (settingsOverlay && !settingsOverlay.classList.contains("hidden")) {
         window.__PEAR_SETTINGS__.close();
       }
     }
+    paletteState.lastFocused = document.activeElement;
+    const boxEl = paletteState.overlay.querySelector(".pear-cmd-box");
+    if (boxEl) boxEl.setAttribute("aria-label", L("Палитра команд", "Command Palette"));
     const input = paletteState.overlay.querySelector(".pear-cmd-input");
     const list = paletteState.overlay.querySelector(".pear-cmd-list");
     paletteState.selectedIdx = 0;
-    if (input) input.value = "";
+    if (input) {
+      input.value = "";
+      input.placeholder = L("Введите команду, пресет или плагин...", "Type a command, preset, or plugin...");
+      input.setAttribute("aria-label", L("Поиск команд", "Command palette search"));
+    }
     if (list) renderPaletteList(list, "");
     paletteState.overlay.classList.remove("hidden");
     if (input) input.focus();
@@ -819,7 +917,10 @@
       const s = (normBuf[i] - 128) / 128;
       sumSq += s * s;
     }
-    const rms = Math.sqrt(sumSq / normBuf.length);
+    const vEl = document.querySelector("video");
+    if (vEl && (vEl.muted || vEl.volume < 0.05)) return;
+    const rawRms = Math.sqrt(sumSq / normBuf.length);
+    const rms = vEl ? rawRms / vEl.volume : rawRms;
     if (rms < 0.005) return; // Silence, do not pump noise floor
 
     const currentDb = 20 * Math.log10(rms);
@@ -827,7 +928,8 @@
 
     const cfg = pCfg("loudness-normalization");
     const targetDb = Number.isFinite(Number(cfg.targetLufs)) ? Number(cfg.targetLufs) : -14;
-    const maxBoostDb = Math.max(0, Math.min(12, Number(cfg.maxBoostDb ?? 6)));
+    const rawMaxBoost = Number(cfg.maxBoostDb);
+    const maxBoostDb = Math.max(0, Math.min(12, Number.isFinite(rawMaxBoost) ? rawMaxBoost : 6));
     const gainDb = Math.max(-12, Math.min(maxBoostDb, targetDb - normEmaDb));
     const linearGain = Math.pow(10, gainDb / 20);
     nodes.normGainNode.gain.setTargetAtTime(linearGain, nodes.audioCtx.currentTime, 0.35);
@@ -872,7 +974,7 @@
     const dialog = document.querySelector("ytmusic-you-there-renderer");
     if (!dialog) return;
     const paper = dialog.closest("tp-yt-paper-dialog");
-    if (paper && (paper.style.display === "none" || paper.getAttribute("aria-hidden") === "true")) {
+    if (paper && (paper.style.display === "none" || paper.getAttribute("aria-hidden") === "true" || getComputedStyle(paper).display === "none")) {
       return;
     }
     const btn = dialog.querySelector("yt-button-renderer button, #confirm-button button, button");
@@ -903,9 +1005,23 @@
     }
   }
 
+  let playlistShelfObs = null;
+  let playlistObservedContents = null;
+  let playlistLastUrl = "";
+
+  function disconnectPlaylistObserver() {
+    if (playlistShelfObs) {
+      playlistShelfObs.disconnect();
+      playlistShelfObs = null;
+      playlistObservedContents = null;
+    }
+  }
+
   function syncPlaylistSearchBar() {
     const existing = document.getElementById("pear-playlist-search-bar");
     if (!isEnabled("playlist-search")) {
+      disconnectPlaylistObserver();
+      playlistLastUrl = "";
       if (existing) {
         const shelf = existing.parentElement;
         if (shelf) applyPlaylistFilter(shelf, "");
@@ -913,19 +1029,54 @@
       }
       return;
     }
-    const shelf = document.querySelector("ytmusic-playlist-shelf-renderer");
-    if (!shelf) {
-      if (existing) existing.remove();
-      return;
+    const shelves = document.querySelectorAll("ytmusic-playlist-shelf-renderer");
+    let shelf = null;
+    for (let i = 0; i < shelves.length; i++) {
+      const s = shelves[i];
+      if (!s.hidden && getComputedStyle(s).display !== "none") {
+        shelf = s;
+        break;
+      }
     }
-    if (existing && existing.parentElement === shelf) {
-      const existingInput = existing.querySelector("input");
-      if (existingInput && existingInput.value) {
-        applyPlaylistFilter(shelf, existingInput.value);
+    if (!shelf) {
+      disconnectPlaylistObserver();
+      if (existing) {
+        if (existing.parentElement) applyPlaylistFilter(existing.parentElement, "");
+        existing.remove();
       }
       return;
     }
-    if (existing) existing.remove();
+    const curUrl = location.href;
+    const urlChanged = Boolean(playlistLastUrl && curUrl !== playlistLastUrl);
+    playlistLastUrl = curUrl;
+
+    const contents = shelf.querySelector("#contents") || shelf;
+    if (playlistObservedContents !== contents) {
+      disconnectPlaylistObserver();
+      playlistObservedContents = contents;
+      playlistShelfObs = new MutationObserver(() => {
+        const inp = document.querySelector("#pear-playlist-search-bar input");
+        applyPlaylistFilter(shelf, inp ? inp.value : "");
+      });
+      playlistShelfObs.observe(contents, { childList: true });
+    }
+
+    if (existing && existing.parentElement === shelf) {
+      const existingInput = existing.querySelector("input");
+      const existingClear = existing.querySelector("button");
+      if (existingInput) {
+        existingInput.placeholder = L("Фильтр треков в плейлисте...", "Filter tracks in playlist...");
+        existingInput.setAttribute("aria-label", existingInput.placeholder);
+        if (urlChanged) existingInput.value = "";
+      }
+      if (existingClear) existingClear.textContent = L("Сброс", "Clear");
+      applyPlaylistFilter(shelf, existingInput ? existingInput.value : "");
+      return;
+    }
+    if (existing) {
+      if (existing.parentElement) applyPlaylistFilter(existing.parentElement, "");
+      existing.remove();
+    }
 
     const bar = el("div", "pear-playlist-search-bar");
     bar.id = "pear-playlist-search-bar";
@@ -975,10 +1126,12 @@
   // =========================================================================
   window.__PEAR_PLUGINS_EXT__.push({
     pillSig() {
+      const stMode = sleepState.mode === "off" ? "st0" : (sleepState.mode === "countdown" ? "st1" : "stx");
+      const abActive = abState.a !== null && abState.b !== null && abState.b - abState.a >= 0.2;
       return [
-        isEnabled("sleep-timer") ? `st:${sleepState.lastPillText}` : "st0",
+        isEnabled("sleep-timer") ? stMode : "st0",
         isEnabled("mini-player") ? "mp1" : "mp0",
-        isEnabled("ab-loop") ? `ab:${abState.a ?? ""}-${abState.b ?? ""}` : "ab0",
+        isEnabled("ab-loop") ? `ab:${abActive ? 1 : 0}:${abState.a ?? ""}-${abState.b ?? ""}` : "ab0",
         isEnabled("quick-track-actions") ? "qta1" : "qta0",
       ].join("|");
     },
@@ -1035,7 +1188,7 @@
       }
 
       if (isEnabled("ab-loop")) {
-        const abActive = abState.a !== null && abState.b !== null;
+        const abActive = abState.a !== null && abState.b !== null && abState.b - abState.a >= 0.2;
         const abBtn = el("button", "pear-pill-btn" + (abActive ? " is-active" : ""), abActive ? "A-B*" : "A-B");
         abBtn.type = "button";
         abBtn.title = L("Повтор фрагмента A-B и закладки", "A-B Loop & Bookmarks");
@@ -1044,29 +1197,44 @@
           togglePopover("ab-loop", abBtn, (pop) => {
             pop.appendChild(el("div", "pear-popover-title", L("Повтор A-B и закладки", "A-B Loop & Bookmarks")));
             const row = el("div", "pear-popover-row");
-            const v = document.querySelector("video");
-            const cur = v ? v.currentTime : 0;
+            const getNow = () => {
+              const vNow = document.querySelector("video");
+              return vNow && Number.isFinite(vNow.currentTime) ? vNow.currentTime : 0;
+            };
+            const cur = getNow();
+            const refreshPillsNow = () => {
+              const plugins = getPlugins();
+              if (plugins && typeof plugins.refreshPills === "function") plugins.refreshPills();
+            };
 
             const setA = el("button", "pear-btn", abState.a !== null ? `A: ${formatTime(abState.a)}` : L("Точка A", "Set A"));
             setA.type = "button";
             setA.addEventListener("click", () => {
-              abState.a = cur;
-              if (abState.b !== null && abState.b <= abState.a) abState.b = null;
+              abState.a = getNow();
+              if (abState.b !== null && abState.b - abState.a < 0.2) abState.b = null;
               renderAbProgressMarker();
+              refreshPillsNow();
               closePopover();
             });
 
             const setB = el("button", "pear-btn", abState.b !== null ? `B: ${formatTime(abState.b)}` : L("Точка B", "Set B"));
             setB.type = "button";
             setB.addEventListener("click", () => {
+              const nowT = getNow();
               if (abState.a === null) abState.a = 0;
-              if (cur <= abState.a) {
+              if (Math.abs(nowT - abState.a) < 0.2) {
+                if (ctrl) ctrl.showToast(L("Точки A и B слишком близко", "A and B points are too close"), 1800);
+                closePopover();
+                return;
+              }
+              if (nowT < abState.a) {
                 abState.b = abState.a;
-                abState.a = cur;
+                abState.a = nowT;
               } else {
-                abState.b = cur;
+                abState.b = nowT;
               }
               renderAbProgressMarker();
+              refreshPillsNow();
               closePopover();
             });
 
@@ -1076,6 +1244,7 @@
               abState.a = null;
               abState.b = null;
               renderAbProgressMarker();
+              refreshPillsNow();
               closePopover();
             });
 
@@ -1090,13 +1259,14 @@
             addBm.type = "button";
             addBm.addEventListener("click", () => {
               if (!vid) return;
+              const nowT = getNow();
               const map = loadBookmarks();
               const list = Array.isArray(map[vid]) ? map[vid] : [];
-              list.push({ pos: Math.floor(cur), label: formatTime(cur) });
-              map[vid] = list.slice(0, 20);
+              list.push({ pos: Math.floor(nowT), label: formatTime(nowT) });
+              map[vid] = list.slice(-20);
               saveBookmarks(map);
               closePopover();
-              if (ctrl) ctrl.showToast(L(`Закладка: ${formatTime(cur)}`, `Bookmark saved at ${formatTime(cur)}`), 1800);
+              if (ctrl) ctrl.showToast(L(`Закладка: ${formatTime(nowT)}`, `Bookmark saved at ${formatTime(nowT)}`), 1800);
             });
             pop.appendChild(addBm);
 
@@ -1186,7 +1356,9 @@
                 L("Открыть в браузере", "Open in Browser"),
                 () => {
                   if (song && song.videoId) {
-                    sendIpc({ type: "openExternal", url: `https://music.youtube.com/watch?v=${song.videoId}` });
+                    sendIpc({ type: "openExternal", url: `https://music.youtube.com/watch?v=${encodeURIComponent(song.videoId)}` });
+                  } else if (ctrl) {
+                    ctrl.showToast(L("Нет активного трека", "No active track"), 1800);
                   }
                 },
               ],
@@ -1195,17 +1367,21 @@
                 () => {
                   if (song && song.imageSrc) {
                     sendIpc({ type: "openExternal", url: song.imageSrc });
+                  } else if (ctrl) {
+                    ctrl.showToast(L("Обложка недоступна", "No cover art available"), 1800);
                   }
                 },
               ],
               [
                 L("Копировать текст песни", "Copy Lyrics"),
                 () => {
+                  if (!ctrl) return;
                   const lyr = rt && rt.lyricsData;
-                  if (!lyr || !ctrl) return;
-                  const txt = lyr.synced && Array.isArray(lyr.lines)
-                    ? lyr.lines.map((l) => l.text).join("\n")
-                    : (lyr.plainLyrics || "");
+                  const txt = lyr
+                    ? (lyr.synced && Array.isArray(lyr.lines)
+                      ? lyr.lines.map((l) => l.text).join("\n")
+                      : (lyr.plainLyrics || ""))
+                    : "";
                   if (txt) {
                     ctrl.copyText(txt);
                     ctrl.showToast(L("Текст скопирован", "Copied lyrics"), 1800);
@@ -1257,6 +1433,10 @@
         abState.b = null;
         renderAbProgressMarker();
       }
+      if (!isEnabled("loudness-normalization")) {
+        normEmaDb = -16;
+        normBuf = null;
+      }
       applyAudioProfileForActiveDevice(false);
       syncPlaylistSearchBar();
     },
@@ -1266,16 +1446,30 @@
       tryAutoplayRequestedPlaylist();
     },
     onVideoAttached(video) {
+      if (pendingProfileVolume !== null && getCtrl()) {
+        const volToApply = pendingProfileVolume;
+        pendingProfileVolume = null;
+        getCtrl().setVolume(volToApply);
+      }
       tryResumePosition(video);
+      renderAbProgressMarker();
+    },
+    onVolumeChanged(linearVol) {
+      const vol = document.getElementById("pear-mini-vol");
+      if (vol && Number.isFinite(linearVol)) {
+        vol.value = String(Math.round(Math.max(0, Math.min(1, linearVol)) * 100));
+      }
     },
     onSongChanged(song) {
       const vid = (song && song.videoId) || "";
       if (sleepState.mode === "end-of-track") {
         stopSleepTimer(false);
-        const v = document.querySelector("video");
-        if (v) v.pause();
-        const ctrl = getCtrl();
-        if (ctrl) ctrl.showToast(L("Таймер сна: пауза в конце трека", "Sleep timer: paused at track end"), 3000);
+        if (isEnabled("sleep-timer")) {
+          const v = document.querySelector("video");
+          if (v) v.pause();
+          const ctrl = getCtrl();
+          if (ctrl) ctrl.showToast(L("Таймер сна: пауза в конце трека", "Sleep timer: paused at track end"), 3000);
+        }
       }
       if (abState.videoId !== vid && pCfg("ab-loop").clearOnTrackChange !== false) {
         abState.videoId = vid;
@@ -1283,6 +1477,7 @@
         abState.b = null;
       }
       resumePromptedForId = "";
+      tryResumePosition(document.querySelector("video"));
       normEmaDb = -16;
       const plugins = getPlugins();
       const nodes = plugins && typeof plugins.getAudioNodes === "function" ? plugins.getAudioNodes() : null;
@@ -1307,12 +1502,13 @@
           const minDur = Math.max(30, Number(pCfg("resume-position").minDurationSecs || 300));
           if (vid && Number.isFinite(video.duration) && video.duration >= minDur) {
             const map = loadResumeMap();
-            if (elapsed >= video.duration - 15 || elapsed < 10) {
+            if (elapsed >= video.duration - 15) {
               delete map[vid];
-            } else {
+              saveResumeMap(map);
+            } else if (elapsed >= 10) {
               map[vid] = { pos: Math.floor(elapsed), ts: now };
+              saveResumeMap(map);
             }
-            saveResumeMap(map);
           }
         }
       }
@@ -1334,7 +1530,11 @@
       renderMiniPlayerOverlay();
     },
     onMiniPlayerChanged() {
+      closePopover();
       renderMiniPlayerOverlay();
+    },
+    onPipModeChanged() {
+      closePopover();
     },
   });
 })();

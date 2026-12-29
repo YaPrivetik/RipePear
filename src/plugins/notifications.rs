@@ -163,6 +163,11 @@ pub fn build_toast_xml_localized(
     } else {
         ""
     };
+    let toast_attrs = if urgency.eq_ignore_ascii_case("high") {
+        r#" duration="long""#
+    } else {
+        ""
+    };
     let next_label = if hide_button_text {
         ">>".to_string()
     } else {
@@ -170,7 +175,7 @@ pub fn build_toast_xml_localized(
     };
 
     format!(
-        r#"<toast><visual><binding template="ToastGeneric">{image_xml}<text>{title_xml}</text><text>{artist_xml}</text></binding></visual><actions><action content="{next_label}" arguments="action=next" activationType="foreground"/></actions>{audio_xml}</toast>"#
+        r#"<toast{toast_attrs}><visual><binding template="ToastGeneric">{image_xml}<text>{title_xml}</text><text>{artist_xml}</text></binding></visual><actions><action content="{next_label}" arguments="action=next" activationType="foreground"/></actions>{audio_xml}</toast>"#
     )
 }
 

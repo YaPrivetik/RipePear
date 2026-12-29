@@ -245,6 +245,15 @@ fn has_lyrics(res: &LyricsResult) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn has_acceptable_lyrics(res: &LyricsResult, allow_plain: bool) -> bool {
+    (res.synced && !res.lines.is_empty())
+        || (allow_plain
+            && res
+                .plain_lyrics
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+}
+
 impl LyricsClient {
     pub fn new(http: reqwest::Client) -> Self {
         Self::with_provider_bases(http, DEFAULT_NETEASE_API, DEFAULT_LYRICS_OVH_API)
@@ -313,13 +322,13 @@ impl LyricsClient {
                     .fetch_from_lrclib(video_id, title, artist, album, duration, cfg)
                     .await
                 {
-                    Ok(res) if has_lyrics(&res) => res,
+                    Ok(res) if has_acceptable_lyrics(&res, cfg.show_lyrics_even_if_inexact) => res,
                     lrclib_miss => {
                         if lrclib_miss.is_err() {
                             had_network_error = true;
                         }
                         match self.fetch_from_netease(video_id, title, artist).await {
-                            Ok(res) if has_lyrics(&res) => res,
+                            Ok(res) if has_acceptable_lyrics(&res, cfg.show_lyrics_even_if_inexact) => res,
                             Ok(_) => {
                                 if cfg.show_lyrics_even_if_inexact {
                                     match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
