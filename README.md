@@ -7,7 +7,7 @@
 
 Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): built on native OS WebViews (`tao` + `wry`) with 51 built-in plugins, 4 built-in CSS themes (`OLED Obsidian`, `Warm Vinyl`, `Nordic Slate`, `Daylight Paper`), full Russian/English UI localization, a frameless resizable Mini-Player, native always-on-top Picture-in-Picture, an async HTTP/WebSocket remote control API, a Model Context Protocol (MCP) server for AI agents, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
 
-> **Early Release Notice:** `RipePear` is under active development (`v0.5.1`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
+> **Early Release Notice:** `RipePear` is under active development (`v0.6.0`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
 
 ## Quick Download
 
@@ -27,11 +27,11 @@ Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](ht
 | **AI Agent Bridge (MCP)** | - | Built-in `mcp-server` plugin (Streamable HTTP `26539` + `--mcp-stdio` bridge) |
 | **License** | MIT | Apache-2.0 |
 
-## Benchmarks & Resource Usage (`v0.5.1` vs Official `v3.12.1`)
+## Benchmarks & Resource Usage (`v0.6.0` vs Official `v3.12.1`)
 
 > Measured on clean isolated profiles (`--user-data-dir` / `--config-dir`): Windows 11 Pro, AMD Ryzen 5 5500 (12 threads), 15.9 GB RAM, `--release` (`6.67 MiB` binary vs official `238.47 MB` EXE / `399.34 MB` unpacked). Official `pear-desktop` `v3.12.1` numbers were recorded previously on the same machine.
 
-| Scenario | Official `pear-desktop` `v3.12.1` (Total WS / Private, CPU) | `RipePear` `v0.5.1` (Total WS / Private, CPU) | Rust Host Only (WS / Private) |
+| Scenario | Official `pear-desktop` `v3.12.1` (Total WS / Private, CPU) | `RipePear` `v0.6.0` (Total WS / Private, CPU) | Rust Host Only (WS / Private) |
 |---|---|---|---|
 | **Cold Startup (Window Ready)** | `2,277 ms` | `252 ms` *(median of 3: 250.5–254.1 ms)* | `252 ms` |
 | **Initial Page Load (`0-8s`)** | `994.83 MB` / `753.29 MB`, `5%` (`79.02 MB` VRAM) | `636.75 MiB` / `468.16 MiB`, `1.6%` | `35.37 MiB` / `8.34 MiB` |

@@ -2,7 +2,7 @@
 
 All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented in this file.
 
-## [0.5.1] - 2026-12-30
+## [0.6.0] - 2026-12-30
 
 ### Security
 - **API & MCP Servers Hardening**: Rejected browser `Origin` headers on WebSocket and `text/plain` CSRF on MCP, enforced strict loopback `Host` validation (including empty `hostname`, IPv6 ports, duplicate/comma-joined headers, and HTTP/1.0 no-Host), enforced `Bearer ` prefix, validated `seek-to`, `volume` (`0..=100`), `AddToQueue`, and Unicode char-length `search` bounds, rejected whitespace `Mcp-Session-Id` and notifications with `id`, and used case-insensitive `is_loopback_host` in IPC config-patch sanitization.

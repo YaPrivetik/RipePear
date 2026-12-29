@@ -6,7 +6,7 @@
   const playerMetadataCache = new Map();
   const initialBootstrap = typeof __PEAR_BOOTSTRAP__ !== "undefined"
     ? __PEAR_BOOTSTRAP__
-    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.5.1" });
+    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.6.0" });
   const coreCssText = typeof __PEAR_CORE_CSS__ !== "undefined"
     ? __PEAR_CORE_CSS__
     : (window.__PEAR_CORE_CSS__ || "");
