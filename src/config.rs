@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,8 +117,14 @@ impl Default for AppConfig {
 }
 
 fn is_valid_ytm_url(raw: &str) -> bool {
+    if raw.len() > 2048 {
+        return false;
+    }
     url::Url::parse(raw).is_ok_and(|u| {
         u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && matches!(u.port(), None | Some(443))
             && u.host_str()
                 .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
     })
@@ -268,7 +274,7 @@ impl AppConfig {
             .and_then(|v| v.as_object_mut())
         {
             if let Some(lfm) = scrobblers.get_mut("lastfm").and_then(|v| v.as_object_mut()) {
-                for key in ["secret", "sessionKey"] {
+                for key in ["secret", "sessionKey", "token"] {
                     if let Some(raw) = lfm.get(key).and_then(|v| v.as_str()).map(str::to_string)
                         && !raw.is_empty()
                     {
@@ -285,6 +291,167 @@ impl AppConfig {
                 lb.insert("token".to_string(), serde_json::Value::String(f(&raw)));
             }
         }
+    }
+
+    fn get_secret_field(&self, key: &str) -> Option<String> {
+        match key {
+            "options.proxy" => Some(self.options.proxy.clone()),
+            "plugins.auth-proxy-adapter.proxy" => self
+                .plugins
+                .get("auth-proxy-adapter")
+                .and_then(|v| v.get("proxy"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            "plugins.api-server.secret" => self
+                .plugins
+                .get("api-server")
+                .and_then(|v| v.get("secret"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            "plugins.mcp-server.secret" => self
+                .plugins
+                .get("mcp-server")
+                .and_then(|v| v.get("secret"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            "plugins.scrobbler.scrobblers.lastfm.secret"
+            | "plugins.scrobbler.scrobblers.lastfm.sessionKey"
+            | "plugins.scrobbler.scrobblers.lastfm.token" => {
+                let field = key.rsplit('.').next()?;
+                self.plugins
+                    .get("scrobbler")
+                    .and_then(|v| v.get("scrobblers"))
+                    .and_then(|v| v.get("lastfm"))
+                    .and_then(|v| v.get(field))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            }
+            "plugins.scrobbler.scrobblers.listenbrainz.token" => self
+                .plugins
+                .get("scrobbler")
+                .and_then(|v| v.get("scrobblers"))
+                .and_then(|v| v.get("listenbrainz"))
+                .and_then(|v| v.get("token"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            _ => None,
+        }
+    }
+
+    fn set_secret_field(&mut self, key: &str, value: String) {
+        let jval = serde_json::Value::String(value);
+        match key {
+            "options.proxy" => {
+                if let serde_json::Value::String(s) = jval {
+                    self.options.proxy = s;
+                }
+            }
+            "plugins.auth-proxy-adapter.proxy" => {
+                if let Some(obj) = self
+                    .plugins
+                    .get_mut("auth-proxy-adapter")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    obj.insert("proxy".to_string(), jval);
+                }
+            }
+            "plugins.api-server.secret" => {
+                if let Some(obj) = self
+                    .plugins
+                    .get_mut("api-server")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    obj.insert("secret".to_string(), jval);
+                }
+            }
+            "plugins.mcp-server.secret" => {
+                if let Some(obj) = self
+                    .plugins
+                    .get_mut("mcp-server")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    obj.insert("secret".to_string(), jval);
+                }
+            }
+            "plugins.scrobbler.scrobblers.lastfm.secret"
+            | "plugins.scrobbler.scrobblers.lastfm.sessionKey"
+            | "plugins.scrobbler.scrobblers.lastfm.token" => {
+                if let Some(field) = key.rsplit('.').next()
+                    && let Some(lfm) = self
+                        .plugins
+                        .get_mut("scrobbler")
+                        .and_then(|v| v.as_object_mut())
+                        .and_then(|m| m.get_mut("scrobblers"))
+                        .and_then(|v| v.as_object_mut())
+                        .and_then(|s| s.get_mut("lastfm"))
+                        .and_then(|v| v.as_object_mut())
+                {
+                    lfm.insert(field.to_string(), jval);
+                }
+            }
+            "plugins.scrobbler.scrobblers.listenbrainz.token" => {
+                if let Some(lb) = self
+                    .plugins
+                    .get_mut("scrobbler")
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|m| m.get_mut("scrobblers"))
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|s| s.get_mut("listenbrainz"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    lb.insert("token".to_string(), jval);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Decrypts all `dpapi:` secret fields while recording any unreadable blobs so `save()` preserves them.
+    /// Also reports whether any plaintext secrets exist on disk that should be migrated to DPAPI immediately.
+    pub fn unprotect_secrets_preserving(&mut self) -> (HashMap<String, String>, bool) {
+        const SECRET_FIELDS: &[&str] = &[
+            "options.proxy",
+            "plugins.auth-proxy-adapter.proxy",
+            "plugins.api-server.secret",
+            "plugins.mcp-server.secret",
+            "plugins.scrobbler.scrobblers.lastfm.secret",
+            "plugins.scrobbler.scrobblers.lastfm.sessionKey",
+            "plugins.scrobbler.scrobblers.lastfm.token",
+            "plugins.scrobbler.scrobblers.listenbrainz.token",
+        ];
+        let mut preserved = HashMap::new();
+        let mut needs_migration = false;
+
+        for &key in SECRET_FIELDS {
+            let Some(raw) = self.get_secret_field(key) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let is_proxy = key.ends_with(".proxy");
+            if raw.starts_with("dpapi:") {
+                match crate::security::try_unprotect_secret_at_rest(&raw) {
+                    Ok(plain) => self.set_secret_field(key, plain),
+                    Err(reason) => {
+                        warn!(
+                            "Could not decrypt '{}' ({}); preserving raw dpapi: blob on disk",
+                            key, reason
+                        );
+                        preserved.insert(key.to_string(), raw);
+                        self.set_secret_field(key, String::new());
+                    }
+                }
+            } else if is_proxy {
+                let (_, had_auth) = crate::security::redact_proxy_url(&raw);
+                if had_auth {
+                    needs_migration = true;
+                }
+            } else {
+                needs_migration = true;
+            }
+        }
+        (preserved, needs_migration)
     }
 
     /// Returns a clone with backend secrets redacted for injection into `window.__PEAR_BOOTSTRAP__`.
@@ -358,12 +525,16 @@ impl AppConfig {
 
 pub fn normalize_ytm_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("youtubemusic://") {
-        let path = rest.trim_start_matches('/');
+    const SCHEME: &str = "youtubemusic://";
+    if trimmed.len() >= SCHEME.len()
+        && trimmed[..SCHEME.len()].eq_ignore_ascii_case(SCHEME)
+    {
+        let path = trimmed[SCHEME.len()..].trim_start_matches('/');
         if path.is_empty() {
             return DEFAULT_YTM_URL.to_string();
         }
-        if path.starts_with("http://") || path.starts_with("https://") {
+        let lower = path.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
             return path.to_string();
         }
         return format!("{DEFAULT_YTM_URL}/{path}");
@@ -375,6 +546,10 @@ pub fn merge_json(target: &mut serde_json::Value, patch: &serde_json::Value) {
     match (target, patch) {
         (serde_json::Value::Object(target_map), serde_json::Value::Object(patch_map)) => {
             for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                    continue;
+                }
                 match target_map.get_mut(k) {
                     Some(existing) if existing.is_object() && v.is_object() => {
                         merge_json(existing, v);
@@ -406,6 +581,7 @@ pub struct ConfigStore {
     version: Arc<AtomicU64>,
     save_lock: Arc<Mutex<()>>,
     read_only_fallback: Arc<std::sync::atomic::AtomicBool>,
+    preserved_dpapi_blobs: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl ConfigStore {
@@ -528,10 +704,27 @@ impl ConfigStore {
                     Err(e) => {
                         warn!("Corrupt config.json at {:?}, using defaults: {}", config_path, e);
                         let corrupt_path = config_dir.join("config.json.corrupt");
-                        if !corrupt_path.exists() {
-                            let _ = fs::rename(&config_path, &corrupt_path)
-                                .or_else(|_| fs::copy(&config_path, &corrupt_path).map(|_| ()));
+                        if corrupt_path.exists() {
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let mut rotated = config_dir.join(format!(
+                                "config.json.corrupt.{ts}.{}",
+                                std::process::id()
+                            ));
+                            let mut seq = 1u32;
+                            while rotated.exists() {
+                                rotated = config_dir.join(format!(
+                                    "config.json.corrupt.{ts}.{}.{seq}",
+                                    std::process::id()
+                                ));
+                                seq += 1;
+                            }
+                            let _ = fs::rename(&corrupt_path, &rotated);
                         }
+                        let _ = fs::rename(&config_path, &corrupt_path)
+                            .or_else(|_| fs::copy(&config_path, &corrupt_path).map(|_| ()));
                         AppConfig::default()
                     }
                 }
@@ -548,7 +741,7 @@ impl ConfigStore {
                 AppConfig::default()
             }
         };
-        parsed.transform_secret_fields(crate::security::unprotect_secret_at_rest, false);
+        let (preserved_blobs, needs_secret_migration) = parsed.unprotect_secrets_preserving();
         parsed.ensure_default_plugins();
         let store = Self {
             config_dir,
@@ -557,11 +750,25 @@ impl ConfigStore {
             version: Arc::new(AtomicU64::new(0)),
             save_lock: Arc::new(Mutex::new(())),
             read_only_fallback: Arc::new(std::sync::atomic::AtomicBool::new(read_only_fallback)),
+            preserved_dpapi_blobs: Arc::new(Mutex::new(preserved_blobs)),
         };
-        if is_missing && !store.config_path.exists() {
+        if (is_missing && !store.config_path.exists())
+            || (needs_secret_migration && !read_only_fallback)
+        {
             let _ = store.save();
         }
         store
+    }
+
+    pub fn has_preserved_dpapi_blob(&self, field_key: &str) -> bool {
+        self.preserved_dpapi_blobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(field_key)
+    }
+
+    pub fn load_default_readonly() -> Self {
+        Self::load_readonly_from_dir(&Self::default_config_dir())
     }
 
     pub fn config_dir(&self) -> &Path {
@@ -614,7 +821,7 @@ impl ConfigStore {
             .ok()
             .and_then(|raw| serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{FEFF}')).ok())
             .unwrap_or_default();
-        parsed.transform_secret_fields(crate::security::unprotect_secret_at_rest, false);
+        let (preserved_blobs, _) = parsed.unprotect_secrets_preserving();
         Self {
             config_dir,
             config_path,
@@ -622,6 +829,7 @@ impl ConfigStore {
             save_lock: Arc::new(Mutex::new(())),
             version: Arc::new(AtomicU64::new(0)),
             read_only_fallback: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            preserved_dpapi_blobs: Arc::new(Mutex::new(preserved_blobs)),
         }
     }
 
@@ -667,6 +875,22 @@ impl ConfigStore {
         });
         let mut snapshot = self.get();
         snapshot.transform_secret_fields(crate::security::protect_secret_at_rest, true);
+        {
+            let mut preserved = self
+                .preserved_dpapi_blobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut resolved_keys = Vec::new();
+            for (field_key, blob) in preserved.iter() {
+                match snapshot.get_secret_field(field_key) {
+                    Some(cur) if !cur.is_empty() => resolved_keys.push(field_key.clone()),
+                    _ => snapshot.set_secret_field(field_key, blob.clone()),
+                }
+            }
+            for k in resolved_keys {
+                preserved.remove(&k);
+            }
+        }
         let json = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         crate::security::write_bytes_atomic(&self.config_path, json.as_bytes(), "config.json")
@@ -757,22 +981,22 @@ impl ConfigStore {
             warn!("Rejected non-allowlisted option update key: {}", key);
             return false;
         }
-        self.update(|cfg| {
+        self.update_if(|cfg| {
             let Ok(mut opts_val) = serde_json::to_value(&cfg.options) else {
-                return false;
+                return (false, false);
             };
             let Some(obj) = opts_val.as_object_mut() else {
-                return false;
+                return (false, false);
             };
             obj.insert(key.to_string(), value.clone());
             match serde_json::from_value::<AppOptions>(opts_val) {
                 Ok(updated) => {
                     cfg.options = updated;
-                    true
+                    (true, true)
                 }
                 Err(e) => {
                     warn!("Invalid app option {}={}: {}", key, value, e);
-                    false
+                    (false, false)
                 }
             }
         })

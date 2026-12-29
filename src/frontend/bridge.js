@@ -6,7 +6,7 @@
   const playerMetadataCache = new Map();
   const initialBootstrap = typeof __PEAR_BOOTSTRAP__ !== "undefined"
     ? __PEAR_BOOTSTRAP__
-    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.4.0" });
+    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.5.0" });
   const coreCssText = typeof __PEAR_CORE_CSS__ !== "undefined"
     ? __PEAR_CORE_CSS__
     : (window.__PEAR_CORE_CSS__ || "");
@@ -208,11 +208,20 @@
     if (isDomainRule) {
       const domainPart = pattern.split("/")[0];
       const hasPath = pattern.includes("/");
-      if (!hasPath) {
-        if (isSafeAllowlistedHost(hostnameLower)) return false;
-        return Boolean(hostnameLower && (hostnameLower === domainPart || hostnameLower.endsWith("." + domainPart)));
+      if (isSafeAllowlistedHost(hostnameLower)) return false;
+      const hostMatches = Boolean(
+        hostnameLower && (hostnameLower === domainPart || hostnameLower.endsWith("." + domainPart))
+      );
+      if (!hostMatches) return false;
+      if (!hasPath) return true;
+      const pathRule = pattern.slice(domainPart.length);
+      try {
+        const parsed = new URL(urlLower, location.href);
+        const hostAndPath = parsed.hostname.toLowerCase() + parsed.pathname.toLowerCase() + parsed.search.toLowerCase();
+        return hostAndPath.includes(pathRule);
+      } catch (_) {
+        return urlLower.includes(pathRule);
       }
-      return urlLower.includes(pattern);
     }
     if (!pattern.includes("/") && isSafeAllowlistedHost(hostnameLower)) {
       return false;
@@ -350,9 +359,9 @@
   if (typeof origFetch === "function") {
     state.adBlockerHookActive = true;
     window.fetch = async function (input, init) {
-      const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+      const reqUrl = typeof input === "string" ? input : (input && (input.url || input.href)) || "";
       if (shouldBlockUrl(reqUrl)) {
-        return new Response("", { status: 204, statusText: "Blocked by RipePear" });
+        return new Response(null, { status: 204, statusText: "Blocked by RipePear" });
       }
 
       const resp = await origFetch.apply(this, arguments);
@@ -379,6 +388,7 @@
             if (stripped) {
               const headers = new Headers(resp.headers);
               headers.delete("content-length");
+              headers.delete("content-encoding");
               return new Response(JSON.stringify(data), {
                 status: resp.status,
                 statusText: resp.statusText,
@@ -396,12 +406,22 @@
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url) {
-    this.__pearUrl = typeof url === "string" ? url : String(url || "");
+    if (this.__pearBlocked) {
+      this.__pearBlocked = false;
+      try {
+        delete this.status;
+        delete this.readyState;
+        delete this.responseText;
+        delete this.response;
+      } catch (_) {}
+    }
+    this.__pearUrl = typeof url === "string" ? url : (url && url.href) || String(url || "");
     return origXhrOpen.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function () {
     if (shouldBlockUrl(this.__pearUrl)) {
       const xhr = this;
+      xhr.__pearBlocked = true;
       queueMicrotask(() => {
         try {
           Object.defineProperty(xhr, "status", { configurable: true, get: () => 204 });
@@ -1317,9 +1337,20 @@
             scrollMoved = modalBody.scrollTop > 0;
             modalBody.scrollTop = 0;
           }
+          const modalEl = overlay ? overlay.querySelector(".pear-modal") : null;
+          if (modalEl && document.documentElement) {
+            const hadPerf = document.documentElement.classList.contains("pear-perf-mode");
+            document.documentElement.classList.add("pear-perf-mode");
+            result.perfModeModalOpacity = getComputedStyle(modalEl).opacity;
+            if (!hadPerf) document.documentElement.classList.remove("pear-perf-mode");
+          }
           result.settingsScrollable = Boolean(modalBody && modalBody.scrollHeight > modalBody.clientHeight && scrollMoved);
           result.settingsRenderedOk = Boolean(
-            overlay && !overlay.classList.contains("hidden") && cards >= 50 && result.settingsScrollable
+            overlay &&
+            !overlay.classList.contains("hidden") &&
+            cards >= 50 &&
+            result.settingsScrollable &&
+            result.perfModeModalOpacity !== "0"
           );
           window.__PEAR_SETTINGS__.close();
         }
@@ -1545,7 +1576,7 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+      if ((e.ctrlKey || e.metaKey) && (e.code === "Comma" || e.key === ",")) {
         e.preventDefault();
         window.__PEAR_CONTROL__.openSettings();
       }

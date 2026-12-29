@@ -93,11 +93,14 @@ pub struct PluginRuntimeManager {
     pub cmd_tx: mpsc::Sender<PlayerControlCommand>,
     pub notify_tx: mpsc::Sender<BackendNotification>,
     pub http: reqwest::Client,
+    loopback_http: reqwest::Client,
     pub sponsorblock: SponsorBlockClient,
     pub lyrics: LyricsClient,
     pub bridge_rpc: Arc<BridgeRpcHub>,
     api_task: Mutex<Option<JoinHandle<()>>>,
     mcp_task: Mutex<Option<JoinHandle<()>>>,
+    api_stop_tx: Mutex<Option<watch::Sender<bool>>>,
+    mcp_stop_tx: Mutex<Option<watch::Sender<bool>>>,
     api_bind_key: Mutex<Option<(String, u16)>>,
     mcp_bind_key: Mutex<Option<(String, u16)>>,
     loop_task: Mutex<Option<JoinHandle<()>>>,
@@ -142,6 +145,14 @@ impl PluginRuntimeManager {
             None
         };
         let http = proxy::build_http_client(proxy_url.as_deref());
+        let loopback_http = reqwest::Client::builder()
+            .user_agent(concat!("ripepear/", env!("CARGO_PKG_VERSION")))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let sponsorblock = SponsorBlockClient::new(http.clone());
         let lyrics = LyricsClient::new(http.clone());
         let (shutdown_tx, _) = watch::channel(false);
@@ -156,11 +167,14 @@ impl PluginRuntimeManager {
             cmd_tx,
             notify_tx,
             http,
+            loopback_http,
             sponsorblock,
             lyrics,
             bridge_rpc,
             api_task: Mutex::new(None),
             mcp_task: Mutex::new(None),
+            api_stop_tx: Mutex::new(None),
+            mcp_stop_tx: Mutex::new(None),
             api_bind_key: Mutex::new(None),
             mcp_bind_key: Mutex::new(None),
             loop_task: Mutex::new(None),
@@ -233,7 +247,7 @@ impl PluginRuntimeManager {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         {
             let active = self.active_downloads.lock().await;
             for tx in active.values() {
@@ -262,13 +276,35 @@ impl PluginRuntimeManager {
         } else {
             self.flush_history_if_dirty().await;
         }
-        if let Some(api_handle) = self.api_task.lock().await.take() {
-            api_handle.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(300), api_handle).await;
+        {
+            let mut api_guard = self.api_task.lock().await;
+            if let Some(stop_tx) = self.api_stop_tx.lock().await.take() {
+                stop_tx.send_replace(true);
+            }
+            if let Some(api_handle) = api_guard.take() {
+                let abort_handle = api_handle.abort_handle();
+                if tokio::time::timeout(Duration::from_millis(500), api_handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
+            }
         }
-        if let Some(mcp_handle) = self.mcp_task.lock().await.take() {
-            mcp_handle.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(300), mcp_handle).await;
+        {
+            let mut mcp_guard = self.mcp_task.lock().await;
+            if let Some(stop_tx) = self.mcp_stop_tx.lock().await.take() {
+                stop_tx.send_replace(true);
+            }
+            if let Some(mcp_handle) = mcp_guard.take() {
+                let abort_handle = mcp_handle.abort_handle();
+                if tokio::time::timeout(Duration::from_millis(500), mcp_handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
+            }
         }
     }
 
@@ -304,37 +340,77 @@ impl PluginRuntimeManager {
             self.flush_history_if_dirty().await;
             return;
         }
+        let mut retry_delay: Option<Duration> = None;
         loop {
-            tokio::select! {
-                _ = self.history_flush_notify.notified() => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                self.flush_history_if_dirty().await;
-                                break;
-                            }
+            let sleep_dur = retry_delay.take();
+            if let Some(dur) = sleep_dur {
+                tokio::select! {
+                    _ = tokio::time::sleep(dur) => {
+                        self.flush_history_if_dirty().await;
+                    }
+                    _ = self.history_flush_notify.notified() => {
+                        self.flush_history_if_dirty().await;
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            self.flush_history_if_dirty().await;
+                            break;
                         }
                     }
-                    self.flush_history_if_dirty().await;
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+            } else {
+                tokio::select! {
+                    _ = self.history_flush_notify.notified() => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    self.flush_history_if_dirty().await;
+                                    break;
+                                }
+                            }
+                        }
                         self.flush_history_if_dirty().await;
-                        break;
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            self.flush_history_if_dirty().await;
+                            break;
+                        }
                     }
                 }
+            }
+            if self.history_dirty.load(Ordering::Acquire) {
+                retry_delay = Some(Duration::from_secs(5));
             }
         }
     }
 
     pub async fn reconcile_mcp_server(&self) {
         let mut task_guard = self.mcp_task.lock().await;
-        let mcp_cfg: McpServerConfig = self.config_store.plugin_config("mcp-server");
-        if !mcp_cfg.enabled {
+        if *self.shutdown_tx.borrow() {
+            if let Some(stop_tx) = self.mcp_stop_tx.lock().await.take() {
+                stop_tx.send_replace(true);
+            }
             if let Some(handle) = task_guard.take() {
                 handle.abort();
                 let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            }
+            return;
+        }
+        let mcp_cfg: McpServerConfig = self.config_store.plugin_config("mcp-server");
+        if !mcp_cfg.enabled {
+            if let Some(stop_tx) = self.mcp_stop_tx.lock().await.take() {
+                stop_tx.send_replace(true);
+            }
+            if let Some(handle) = task_guard.take() {
+                let abort_handle = handle.abort_handle();
+                if tokio::time::timeout(Duration::from_millis(500), handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
             }
             *self.mcp_bind_key.lock().await = None;
             *self.mcp_bound_addr.lock().await = None;
@@ -361,15 +437,26 @@ impl PluginRuntimeManager {
             return;
         }
 
+        if let Some(stop_tx) = self.mcp_stop_tx.lock().await.take() {
+            stop_tx.send_replace(true);
+        }
         if let Some(handle) = task_guard.take() {
-            handle.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(500), handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
         *self.mcp_bind_key.lock().await = None;
         *self.mcp_bound_addr.lock().await = None;
 
         let store = self.config_store.clone();
         let _ = tokio::task::spawn_blocking(move || mcp_server::ensure_mcp_secret(&store)).await;
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
         let mcp_cfg: McpServerConfig = self.config_store.plugin_config("mcp-server");
 
         let state = McpState::new(
@@ -384,6 +471,12 @@ impl PluginRuntimeManager {
 
         match mcp_server::bind_listener(&mcp_cfg).await {
             Ok((listener, addr)) => {
+                if *self.shutdown_tx.borrow() {
+                    drop(listener);
+                    return;
+                }
+                let (stop_tx, stop_rx) = watch::channel(false);
+                *self.mcp_stop_tx.lock().await = Some(stop_tx);
                 *self.mcp_bind_key.lock().await = Some(desired_key);
                 *self.mcp_bound_addr.lock().await = Some(addr);
                 self.send_notification(BackendNotification::McpServerStatus {
@@ -391,11 +484,23 @@ impl PluginRuntimeManager {
                     error: None,
                 });
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = mcp_server::serve_with_listener(listener, state).await {
+                    if let Err(e) = mcp_server::serve_with_listener_graceful(listener, state, stop_rx).await {
                         warn!("MCP server stopped: {}", e);
                     }
                 });
                 *task_guard = Some(handle);
+                // Re-check shutdown right after storing handle so concurrent shutdown never leaks it.
+                if *self.shutdown_tx.borrow() {
+                    if let Some(stx) = self.mcp_stop_tx.lock().await.take() {
+                        stx.send_replace(true);
+                    }
+                    if let Some(h) = task_guard.take() {
+                        let abort_h = h.abort_handle();
+                        if tokio::time::timeout(Duration::from_millis(500), h).await.is_err() {
+                            abort_h.abort();
+                        }
+                    }
+                }
             }
             Err(e) => {
                 warn!("Failed to start MCP server: {}", e);
@@ -409,11 +514,29 @@ impl PluginRuntimeManager {
 
     pub async fn reconcile_api_server(&self) {
         let mut task_guard = self.api_task.lock().await;
-        let api_cfg: ApiServerConfig = self.config_store.plugin_config("api-server");
-        if !api_cfg.enabled && !self.force_api_server {
+        if *self.shutdown_tx.borrow() {
+            if let Some(stop_tx) = self.api_stop_tx.lock().await.take() {
+                stop_tx.send_replace(true);
+            }
             if let Some(handle) = task_guard.take() {
                 handle.abort();
                 let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            }
+            return;
+        }
+        let api_cfg: ApiServerConfig = self.config_store.plugin_config("api-server");
+        if !api_cfg.enabled && !self.force_api_server {
+            if let Some(stop_tx) = self.api_stop_tx.lock().await.take() {
+                stop_tx.send_replace(true);
+            }
+            if let Some(handle) = task_guard.take() {
+                let abort_handle = handle.abort_handle();
+                if tokio::time::timeout(Duration::from_millis(500), handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
             }
             *self.api_bind_key.lock().await = None;
             *self.api_bound_addr.lock().await = None;
@@ -439,15 +562,26 @@ impl PluginRuntimeManager {
             return;
         }
 
+        if let Some(stop_tx) = self.api_stop_tx.lock().await.take() {
+            stop_tx.send_replace(true);
+        }
         if let Some(handle) = task_guard.take() {
-            handle.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(500), handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
         *self.api_bind_key.lock().await = None;
         *self.api_bound_addr.lock().await = None;
 
         let store = self.config_store.clone();
         let _ = tokio::task::spawn_blocking(move || api_server::ensure_secret(&store)).await;
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
         let api_cfg: ApiServerConfig = self.config_store.plugin_config("api-server");
 
         let state = ApiState {
@@ -459,6 +593,12 @@ impl PluginRuntimeManager {
 
         match api_server::bind_listener(&api_cfg).await {
             Ok((listener, addr)) => {
+                if *self.shutdown_tx.borrow() {
+                    drop(listener);
+                    return;
+                }
+                let (stop_tx, stop_rx) = watch::channel(false);
+                *self.api_stop_tx.lock().await = Some(stop_tx);
                 *self.api_bind_key.lock().await = Some(desired_key);
                 *self.api_bound_addr.lock().await = Some(addr);
                 self.send_notification(BackendNotification::ApiServerStatus {
@@ -467,12 +607,24 @@ impl PluginRuntimeManager {
                 });
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        api_server::serve_with_listener_options(listener, state, headless).await
+                        api_server::serve_with_listener_graceful(listener, state, headless, stop_rx).await
                     {
                         warn!("API server stopped: {}", e);
                     }
                 });
                 *task_guard = Some(handle);
+                // Re-check shutdown right after storing handle so concurrent shutdown never leaks it.
+                if *self.shutdown_tx.borrow() {
+                    if let Some(stx) = self.api_stop_tx.lock().await.take() {
+                        stx.send_replace(true);
+                    }
+                    if let Some(h) = task_guard.take() {
+                        let abort_h = h.abort_handle();
+                        if tokio::time::timeout(Duration::from_millis(500), h).await.is_err() {
+                            abort_h.abort();
+                        }
+                    }
+                }
             }
             Err(e) => {
                 warn!("Failed to start API server: {}", e);
@@ -622,7 +774,7 @@ impl PluginRuntimeManager {
         let lang = self.current_lang();
         let scrob_cfg: ScrobblerConfig = self.config_store.plugin_config("scrobbler");
         let lfm: LastFmConfig = scrob_cfg.scrobblers.lastfm;
-        let client = ScrobblerClient::new(self.http.clone());
+        let client = ScrobblerClient::from_strict_client(self.http.clone());
         match client.fetch_lastfm_auth_token(&lfm).await {
             Ok(token) => {
                 let url = ScrobblerClient::lastfm_auth_url(&lfm.api_key, &token);
@@ -673,7 +825,7 @@ impl PluginRuntimeManager {
         };
         let scrob_cfg: ScrobblerConfig = self.config_store.plugin_config("scrobbler");
         let lfm = scrob_cfg.scrobblers.lastfm;
-        let client = ScrobblerClient::new(self.http.clone());
+        let client = ScrobblerClient::from_strict_client(self.http.clone());
         match client.exchange_lastfm_session(&lfm, &token).await {
             Ok(session_key) => {
                 *self.pending_lastfm_token.lock().await = None;
@@ -747,6 +899,44 @@ impl PluginRuntimeManager {
         });
     }
 
+    fn build_updater_http_client(&self, timeout: Duration) -> Result<reqwest::Client, String> {
+        let proxy_url = self.config_store.read_with(|cfg| {
+            if cfg.is_plugin_enabled("auth-proxy-adapter") {
+                let p: proxy::AuthProxyConfig = cfg.plugin_config("auth-proxy-adapter");
+                if !p.proxy.trim().is_empty() {
+                    return Some(p.proxy);
+                }
+            }
+            if !cfg.options.proxy.trim().is_empty() {
+                Some(cfg.options.proxy.clone())
+            } else {
+                None
+            }
+        });
+        let make_builder = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("ripepear/", env!("CARGO_PKG_VERSION")))
+                .redirect(crate::updater::build_updater_redirect_policy())
+                .timeout(timeout)
+        };
+        if let Some(raw) = proxy_url.as_deref() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let (safe_label, _) = crate::security::redact_proxy_url(trimmed);
+                let proxy = reqwest::Proxy::all(trimmed)
+                    .map_err(|e| format!("Invalid configured proxy '{safe_label}' for update: {e}"))?;
+                return make_builder()
+                    .proxy(proxy)
+                    .build()
+                    .map_err(|e| format!("Failed to build update client for proxy '{safe_label}': {e}"));
+            }
+        }
+        make_builder()
+            .build()
+            .or_else(|_| make_builder().no_proxy().build())
+            .map_err(|e| format!("Failed to construct restricted HTTP client for update: {e}"))
+    }
+
     pub async fn check_for_updates(&self, manual: bool) {
         let lang = self.current_lang();
         if manual {
@@ -757,7 +947,25 @@ impl PluginRuntimeManager {
                 manual: true,
             });
         }
-        match crate::updater::check_latest_release(&self.http, env!("CARGO_PKG_VERSION")).await {
+        let check_http = match self.build_updater_http_client(Duration::from_secs(12)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.send_notification(BackendNotification::UpdateStatus {
+                    checking: false,
+                    available: None,
+                    error: Some(e.clone()),
+                    manual,
+                });
+                if manual {
+                    self.send_notification(BackendNotification::Toast {
+                        message: e,
+                        duration_ms: 3500,
+                    });
+                }
+                return;
+            }
+        };
+        match crate::updater::check_latest_release(&check_http, env!("CARGO_PKG_VERSION")).await {
             Ok(Some(info)) => {
                 *self.cached_update.lock().await = Some(info.clone());
                 self.send_notification(BackendNotification::UpdateStatus {
@@ -816,49 +1024,20 @@ impl PluginRuntimeManager {
             message: tr(lang, "toast.update_downloading").to_string(),
             duration_ms: 10000,
         });
-        let proxy_url = self.config_store.read_with(|cfg| {
-            if cfg.is_plugin_enabled("auth-proxy-adapter") {
-                let p: proxy::AuthProxyConfig = cfg.plugin_config("auth-proxy-adapter");
-                if !p.proxy.trim().is_empty() {
-                    return Some(p.proxy);
-                }
-            }
-            if !cfg.options.proxy.trim().is_empty() {
-                Some(cfg.options.proxy.clone())
-            } else {
-                None
-            }
-        });
-        let updater_http = {
-            let make_builder = || {
-                reqwest::Client::builder()
-                    .user_agent(concat!("ripepear/", env!("CARGO_PKG_VERSION")))
-                    .redirect(crate::updater::build_updater_redirect_policy())
-                    .timeout(Duration::from_secs(120))
-            };
-            let proxied = proxy_url.as_deref().and_then(|raw| {
-                let p = reqwest::Proxy::all(raw.trim()).ok()?;
-                make_builder().proxy(p).build().ok()
-            });
-            match proxied
-                .or_else(|| make_builder().build().ok())
-                .or_else(|| make_builder().no_proxy().build().ok())
-            {
-                Some(client) => client,
-                None => {
-                    let msg = "Failed to construct restricted HTTP client for update download".to_string();
-                    self.send_notification(BackendNotification::UpdateStatus {
-                        checking: false,
-                        available: None,
-                        error: Some(msg.clone()),
-                        manual: true,
-                    });
-                    self.send_notification(BackendNotification::Toast {
-                        message: format!("{}: {msg}", tr(lang, "toast.update_failed")),
-                        duration_ms: 4000,
-                    });
-                    return;
-                }
+        let updater_http = match self.build_updater_http_client(Duration::from_secs(120)) {
+            Ok(client) => client,
+            Err(msg) => {
+                self.send_notification(BackendNotification::UpdateStatus {
+                    checking: false,
+                    available: None,
+                    error: Some(msg.clone()),
+                    manual: true,
+                });
+                self.send_notification(BackendNotification::Toast {
+                    message: format!("{}: {msg}", tr(lang, "toast.update_failed")),
+                    duration_ms: 4000,
+                });
+                return;
             }
         };
         match crate::updater::download_and_stage_update_verified(&updater_http, &info).await {
@@ -882,7 +1061,7 @@ impl PluginRuntimeManager {
 
     async fn run_event_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         let mut rx = self.player.subscribe();
-        let scrobbler_client = Arc::new(ScrobblerClient::new(self.http.clone()));
+        let scrobbler_client = Arc::new(ScrobblerClient::from_strict_client(self.http.clone()));
         let mut scrobble_tracker = ScrobbleTracker::default();
         let mut history_tracker = HistoryTracker::default();
         let mut ap_state = AutoPauseState::default();
@@ -959,7 +1138,7 @@ impl PluginRuntimeManager {
             }
         });
 
-        let tuna_http = self.http.clone();
+        let tuna_http = self.loopback_http.clone();
         let mut tuna_shutdown = self.shutdown_tx.subscribe();
         let tuna_worker = tokio::spawn(async move {
             let mut failures: u32 = 0;
@@ -988,7 +1167,7 @@ impl PluginRuntimeManager {
             }
         });
 
-        let lumia_http = self.http.clone();
+        let lumia_http = self.loopback_http.clone();
         let mut lumia_shutdown = self.shutdown_tx.subscribe();
         let lumia_worker = tokio::spawn(async move {
             let mut failures: u32 = 0;

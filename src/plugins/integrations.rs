@@ -32,7 +32,7 @@ impl Default for LumiaStreamConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            endpoint: "http://127.0.0.1:39231".to_string(),
+            endpoint: "http://127.0.0.1:39231/api/send".to_string(),
         }
     }
 }

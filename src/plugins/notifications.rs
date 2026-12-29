@@ -174,6 +174,22 @@ pub fn build_toast_xml_localized(
     )
 }
 
+fn is_supported_image_magic(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    false
+}
+
 async fn download_cover_to_cache(
     http: &reqwest::Client,
     image_url: Option<&str>,
@@ -204,7 +220,11 @@ async fn download_cover_to_cache(
             }
             out.extend_from_slice(&chunk);
         }
-        if out.is_empty() { None } else { Some(out) }
+        if out.is_empty() || !is_supported_image_magic(&out) {
+            None
+        } else {
+            Some(out)
+        }
     })
     .await
     .ok()??;
@@ -328,6 +348,17 @@ impl NotificationDispatcher {
         force: bool,
         next_label: &str,
     ) {
+        if !song.is_valid() {
+            return;
+        }
+        #[cfg(windows)]
+        let permit = {
+            let Ok(p) = self.active_toast.clone().try_acquire_owned() else {
+                debug!("Skipping toast notification: previous toast dispatch in progress");
+                return;
+            };
+            p
+        };
         if !self.should_notify(song, force) {
             return;
         }
@@ -336,10 +367,6 @@ impl NotificationDispatcher {
 
         #[cfg(windows)]
         {
-            let Ok(permit) = self.active_toast.clone().try_acquire_owned() else {
-                debug!("Skipping toast notification: previous toast dispatch in progress");
-                return;
-            };
             let cover_path = download_cover_to_cache(
                 http,
                 song.image_src.as_deref(),

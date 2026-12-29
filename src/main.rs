@@ -52,8 +52,8 @@ fn main() {
     }
     if args.mcp_stdio {
         let store = match &args.config_dir {
-            Some(dir) => ripepear::config::ConfigStore::load_from_dir(dir),
-            None => ripepear::config::ConfigStore::load_default(),
+            Some(dir) => ripepear::config::ConfigStore::load_readonly_from_dir(dir),
+            None => ripepear::config::ConfigStore::load_default_readonly(),
         };
         let code = ripepear::plugins::mcp_server::run_stdio_bridge(
             &store,

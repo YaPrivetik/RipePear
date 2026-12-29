@@ -220,7 +220,7 @@
         runtime.sourceNode = cachedSource;
         runtime.connectedVideo = video;
         if (runtime.audioCtx.state === "suspended" && !video.paused) {
-          runtime.audioCtx.resume().catch(() => {});
+          ensureAudioContextRunning();
         }
       }
       runtime.audioGraphKey = "";
@@ -233,12 +233,13 @@
     try {
       if (!runtime.audioCtx) {
         runtime.audioCtx = new AudioCtx();
+        runtime.audioDesiredRunning = !video.paused;
         if (video.paused && runtime.audioCtx.state === "running") {
-          runtime.audioCtx.suspend().catch(() => {});
+          suspendAudioContextSafe();
         }
       }
-      if (runtime.audioCtx.state === "suspended" && !video.paused) {
-        runtime.audioCtx.resume().catch(() => {});
+      if (!video.paused) {
+        ensureAudioContextRunning();
       }
 
       let source = sourceNodeCache.get(video);
@@ -646,18 +647,46 @@
     return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
   }
 
+  function ensureAudioContextRunning() {
+    runtime.audioDesiredRunning = true;
+    if (!runtime.audioCtx) return;
+    if (runtime.audioCtx.state === "suspended" || runtime.audioSuspendInFlight) {
+      runtime.audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function suspendAudioContextSafe() {
+    runtime.audioDesiredRunning = false;
+    if (!runtime.audioCtx || runtime.audioCtx.state !== "running") return;
+    runtime.audioSuspendInFlight = true;
+    runtime.audioCtx.suspend()
+      .then(() => {
+        runtime.audioSuspendInFlight = false;
+        if (runtime.audioDesiredRunning && runtime.audioCtx && runtime.audioCtx.state === "suspended") {
+          runtime.audioCtx.resume().catch(() => {});
+        }
+      })
+      .catch(() => {
+        runtime.audioSuspendInFlight = false;
+      });
+  }
+
   function setCrossfadeVolume(video, vol) {
     if (!video) return;
     const clamped = Math.max(0, Math.min(1, Number(vol)));
     runtime.lastCrossfadeVol = clamped;
     runtime.lastCrossfadeSetAt = performance.now();
+    window.__PEAR_CROSSFADE_ACTIVE__ = true;
     window.__PEAR_INTERNAL_FADE__ = true;
     try {
       video.volume = clamped;
     } finally {
       setTimeout(() => {
         if (!runtime.crossfadeTimer && !runtime.fadingOutActive) {
-          window.__PEAR_INTERNAL_FADE__ = false;
+          window.__PEAR_CROSSFADE_ACTIVE__ = false;
+          if (!window.__PEAR_SLEEP_FADE_ACTIVE__) {
+            window.__PEAR_INTERNAL_FADE__ = false;
+          }
         }
       }, 60);
     }
@@ -686,8 +715,15 @@
     runtime.fadeOutFloorVol = null;
     runtime.pendingFadeIn = false;
 
-    const fadeInMs = Math.max(200, Math.min(8000, Number(pCfg("crossfade").fadeInMs || 1500)));
+    const rawFadeIn = pCfg("crossfade").fadeInMs;
+    const fadeInMs = Math.max(0, Math.min(8000, Number.isFinite(Number(rawFadeIn)) ? Number(rawFadeIn) : 1500));
     const targetVol = resolveCrossfadeTargetVol(video);
+    if (fadeInMs <= 0) {
+      setCrossfadeVolume(video, targetVol);
+      runtime.knownUserVolume = targetVol;
+      runtime.userTargetVolume = null;
+      return;
+    }
     runtime.userTargetVolume = targetVol;
     const tickMs = 50;
     const steps = Math.max(1, Math.round(fadeInMs / tickMs));
@@ -2013,21 +2049,25 @@
 
   function normalizeAccelSpec(spec) {
     if (!spec || typeof spec !== "string") return "";
-    return spec
-      .split("+")
-      .map((s) => s.trim().toLowerCase())
-      .map((t) => {
-        if (t === "control" || t === "commandorcontrol" || t === "cmdorctrl") return "ctrl";
-        if (t === "option") return "alt";
-        if (t === "meta" || t === "cmd" || t === "command" || t === "win") return "super";
-        if (t === "arrowleft") return "left";
-        if (t === "arrowright") return "right";
-        if (t === "arrowup") return "up";
-        if (t === "arrowdown") return "down";
-        return t;
-      })
-      .filter(Boolean)
-      .join("+");
+    const modOrder = ["ctrl", "shift", "alt", "super"];
+    const mods = new Set();
+    let mainKey = "";
+    for (const raw of spec.split("+")) {
+      const t = raw.trim().toLowerCase();
+      if (!t) continue;
+      if (t === "ctrl" || t === "control" || t === "commandorcontrol" || t === "cmdorctrl") mods.add("ctrl");
+      else if (t === "shift") mods.add("shift");
+      else if (t === "alt" || t === "option") mods.add("alt");
+      else if (t === "super" || t === "meta" || t === "cmd" || t === "command" || t === "win") mods.add("super");
+      else if (t === "arrowleft") mainKey = "left";
+      else if (t === "arrowright") mainKey = "right";
+      else if (t === "arrowup") mainKey = "up";
+      else if (t === "arrowdown") mainKey = "down";
+      else mainKey = t;
+    }
+    const parts = modOrder.filter((m) => mods.has(m));
+    if (mainKey) parts.push(mainKey);
+    return parts.join("+");
   }
 
   function setupLocalShortcutsListener() {
@@ -2105,7 +2145,10 @@
         runtime.pendingFadeIn = false;
         runtime.fadeOutFloorVol = null;
         runtime.userTargetVolume = null;
-        window.__PEAR_INTERNAL_FADE__ = false;
+        window.__PEAR_CROSSFADE_ACTIVE__ = false;
+        if (!window.__PEAR_SLEEP_FADE_ACTIVE__) {
+          window.__PEAR_INTERNAL_FADE__ = false;
+        }
       }
       const v = document.querySelector("video");
       if (v) {
@@ -2185,10 +2228,12 @@
       }
     },
     onPlaybackChanged(isPlaying, video) {
-      if (isPlaying && video) {
-        ensureAudioGraph(video);
-      } else if (!isPlaying && runtime.audioCtx && runtime.audioCtx.state === "running") {
-        runtime.audioCtx.suspend().catch(() => {});
+      if (isPlaying) {
+        const v = video || document.querySelector("video");
+        if (v) ensureAudioGraph(v);
+        ensureAudioContextRunning();
+      } else {
+        suspendAudioContextSafe();
       }
       if (runtime.pipModeActive) {
         renderPipOverlay();
@@ -2307,8 +2352,10 @@
       if (isEnabled("crossfade")) {
         const v = document.querySelector("video");
         if (v) {
-          const fadeOutSecs = Math.max(0, Math.min(8, Number(pCfg("crossfade").fadeOutMs || 1500) / 1000));
+          const rawFadeOut = pCfg("crossfade").fadeOutMs;
+          const fadeOutSecs = Math.max(0, Math.min(8, (Number.isFinite(Number(rawFadeOut)) ? Number(rawFadeOut) : 1500) / 1000));
           const inOldTail =
+            fadeOutSecs > 0 &&
             (v.currentTime || 0) > 3 &&
             Number.isFinite(v.duration) &&
             (v.duration - (v.currentTime || 0)) <= fadeOutSecs + 2.0;
@@ -2340,7 +2387,8 @@
       }
       // Crossfade fade-out / delayed fade-in
       if (isEnabled("crossfade") && video && Number.isFinite(video.duration) && video.duration > 10) {
-        const fadeOutSecs = Math.max(0, Math.min(8, Number(pCfg("crossfade").fadeOutMs || 1500) / 1000));
+        const rawFadeOut = pCfg("crossfade").fadeOutMs;
+        const fadeOutSecs = Math.max(0, Math.min(8, (Number.isFinite(Number(rawFadeOut)) ? Number(rawFadeOut) : 1500) / 1000));
         const remaining = video.duration - elapsed;
         if ((runtime.pendingFadeIn || runtime.fadingOutActive) && elapsed < 2.5) {
           startCrossfadeFadeIn(video);
@@ -2411,8 +2459,8 @@
           }
         }
       }
-      // Skip silences (full fftSize buffer + 350ms continuous silence threshold)
-      if (isEnabled("skip-silences") && runtime.analyserNode && video && !video.paused) {
+      // Skip silences (full fftSize buffer + 350ms continuous silence threshold; skip when muted/very quiet)
+      if (isEnabled("skip-silences") && runtime.analyserNode && video && !video.paused && !video.muted && video.volume >= 0.05) {
         if (!runtime.silenceBuf || runtime.silenceBuf.length !== runtime.analyserNode.fftSize) {
           runtime.silenceBuf = new Uint8Array(runtime.analyserNode.fftSize);
         }

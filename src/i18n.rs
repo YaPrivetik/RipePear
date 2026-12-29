@@ -55,7 +55,8 @@ impl Language {
                 )
             };
             if status.is_ok() && byte_len >= 2 {
-                let len = (byte_len as usize / 2).saturating_sub(1);
+                let clamped = (byte_len as usize).min(buf.len() * std::mem::size_of::<u16>());
+                let len = (clamped / 2).saturating_sub(1);
                 let locale = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
                 if locale.starts_with("ru") {
                     return Self::Ru;

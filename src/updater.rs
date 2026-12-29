@@ -216,9 +216,11 @@ pub async fn check_latest_release(
     let exe_asset = rel
         .assets
         .iter()
-        .find(|a| {
-            a.name.eq_ignore_ascii_case("ripepear.exe")
-                || a.name.to_ascii_lowercase().ends_with(".exe")
+        .find(|a| a.name.eq_ignore_ascii_case("ripepear.exe"))
+        .or_else(|| {
+            rel.assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
         .filter(|a| is_allowed_release_download(&a.browser_download_url));
 
@@ -257,11 +259,23 @@ pub async fn check_latest_release(
         .trim_start_matches(['v', 'V'])
         .to_string();
 
+    let html_url = if rel
+        .html_url
+        .starts_with("https://github.com/YaPrivetik/RipePear/releases/")
+    {
+        rel.html_url
+    } else {
+        format!(
+            "https://github.com/YaPrivetik/RipePear/releases/tag/{}",
+            rel.tag_name
+        )
+    };
+
     Ok(Some(UpdateInfo {
         version,
         tag: rel.tag_name,
         download_url: asset.browser_download_url.clone(),
-        html_url: rel.html_url,
+        html_url,
         expected_sha256,
         expected_sig_url,
     }))
@@ -311,10 +325,23 @@ pub fn verify_ed25519_signature(
         .map_err(|_| "Update Ed25519 signature verification failed".to_string())
 }
 
+fn url_release_tag(raw: &str) -> Option<&str> {
+    let idx = raw.find("/releases/download/")?;
+    let rest = &raw[idx + "/releases/download/".len()..];
+    rest.split('/').next().filter(|s| !s.is_empty())
+}
+
 pub async fn download_and_stage_update_verified(
     http: &reqwest::Client,
     info: &UpdateInfo,
 ) -> Result<PathBuf, String> {
+    let current_ver = env!("CARGO_PKG_VERSION");
+    if !is_newer_version(&info.tag, current_ver) || !is_newer_version(&info.version, current_ver) {
+        return Err(format!(
+            "Refusing downgrade or non-newer update version: {} (current {current_ver})",
+            info.tag
+        ));
+    }
     if !is_allowed_release_download(&info.download_url) {
         return Err("Blocked untrusted update download URL".to_string());
     }
@@ -328,6 +355,12 @@ pub async fn download_and_stage_update_verified(
         .ok_or_else(|| "Refusing to install update without Ed25519 signature".to_string())?;
     if !is_allowed_release_download(sig_url) {
         return Err("Blocked untrusted update signature URL".to_string());
+    }
+    let expected_tag = info.tag.trim();
+    if url_release_tag(&info.download_url) != Some(expected_tag)
+        || url_release_tag(sig_url) != Some(expected_tag)
+    {
+        return Err("Update URL release tag does not match announced tag".to_string());
     }
 
     let current_exe =

@@ -222,6 +222,26 @@ pub struct ScrobblerClient {
 
 impl ScrobblerClient {
     pub fn new(http: reqwest::Client) -> Self {
+        // Ensure scrobbler requests never follow redirects (which could forward API credentials/signatures).
+        let _ = http;
+        let strict_http = reqwest::Client::builder()
+            .user_agent(concat!("ripepear/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http: strict_http }
+    }
+
+    pub fn with_proxy(proxy_raw: Option<&str>) -> Self {
+        Self {
+            http: crate::plugins::proxy::build_http_client(proxy_raw),
+        }
+    }
+
+    /// Constructs a client from an already-configured `Policy::none()` `reqwest::Client` (preserving proxy settings).
+    pub fn from_strict_client(http: reqwest::Client) -> Self {
         Self { http }
     }
 
@@ -430,17 +450,44 @@ impl ScrobblerClient {
 
         for attempt in 0..2 {
             match self.http.post(&lfm.api_root).form(&params).send().await {
+                Ok(resp) if resp.status().is_redirection() => {
+                    warn!(
+                        "Last.fm {} returned redirect {}, refusing to follow",
+                        method,
+                        resp.status()
+                    );
+                    return (false, format!("Last.fm blocked redirect HTTP {}", resp.status()));
+                }
                 Ok(mut resp) if resp.status().is_success() => {
                     let mut body = Vec::new();
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        if body.len().saturating_add(chunk.len()) > 64 * 1024 {
-                            break;
+                    let mut read_failed = false;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if body.len().saturating_add(chunk.len()) > 64 * 1024 {
+                                    break;
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                warn!("Last.fm {} body read failed: {}", method, e);
+                                read_failed = true;
+                                break;
+                            }
                         }
-                        body.extend_from_slice(&chunk);
                     }
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
-                        && let Some(err_code) = val.get("error")
-                    {
+                    if read_failed {
+                        return (false, "Last.fm incomplete response body".to_string());
+                    }
+                    let val: serde_json::Value = match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("Last.fm {} invalid JSON response: {}", method, e);
+                            return (false, "Last.fm invalid JSON response".to_string());
+                        }
+                    };
+                    if let Some(err_code) = val.get("error") {
                         let msg = val
                             .get("message")
                             .and_then(|v| v.as_str())

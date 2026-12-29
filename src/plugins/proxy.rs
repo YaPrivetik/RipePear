@@ -41,6 +41,7 @@ pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
     let base_builder = || {
         reqwest::Client::builder()
             .user_agent(ua)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(12))
     };
@@ -80,19 +81,21 @@ pub fn build_http_client(proxy_raw: Option<&str>) -> reqwest::Client {
             }
             match reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
             {
                 Ok(client) => client,
                 Err(e2) => {
                     tracing::error!("Fallback no_proxy HTTP client build also failed: {}", e2);
-                    // Last-resort direct client with timeouts disabled to avoid aborting on system-proxy errors.
+                    // Last-resort client without calling std::process::exit so Drop guards run cleanly.
                     reqwest::Client::builder()
                         .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
                         .build()
                         .unwrap_or_else(|e3| {
                             tracing::error!("Minimal HTTP client build failed: {}", e3);
-                            std::process::exit(1);
+                            reqwest::Client::new()
                         })
                 }
             }

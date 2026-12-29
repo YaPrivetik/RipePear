@@ -88,6 +88,10 @@ fn json_as_u64(val: &Value) -> Option<u64> {
 }
 
 pub fn ensure_mcp_secret(config_store: &ConfigStore) -> String {
+    if config_store.has_preserved_dpapi_blob("plugins.mcp-server.secret") {
+        tracing::warn!("MCP server secret could not be decrypted from DPAPI; refusing to overwrite preserved blob");
+        return String::new();
+    }
     let cur: McpServerConfig = config_store.plugin_config("mcp-server");
     if !cur.secret.trim().is_empty() {
         return cur.secret;
@@ -261,19 +265,12 @@ impl McpState {
     }
 }
 
-/// Rejects untrusted browser Origin headers (including localhost dev servers) to protect MCP against CSRF / DNS rebinding.
+/// Rejects all browser Origin headers to protect MCP against CSRF / DNS rebinding.
 fn check_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
-    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
-        return Ok(());
-    };
-    let Ok(raw) = origin.to_str() else {
+    if headers.contains_key(axum::http::header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
-    };
-    if raw.eq_ignore_ascii_case("https://music.youtube.com") {
-        Ok(())
-    } else {
-        Err(StatusCode::FORBIDDEN)
     }
+    Ok(())
 }
 
 async fn guard_host_and_origin(
@@ -282,9 +279,14 @@ async fn guard_host_and_origin(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let cfg: McpServerConfig = state.config_store.plugin_config("mcp-server");
-    if is_loopback_host(&cfg.hostname)
-        && let Some(host_hdr) = req.headers().get(axum::http::header::HOST)
-    {
+    if is_loopback_host(&cfg.hostname) {
+        let mut hosts = req.headers().get_all(axum::http::header::HOST).iter();
+        let Some(host_hdr) = hosts.next() else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if hosts.next().is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let Ok(host_str) = host_hdr.to_str() else {
             return Err(StatusCode::FORBIDDEN);
         };
@@ -314,7 +316,7 @@ fn check_mcp_auth(headers: &HeaderMap, state: &McpState) -> Result<(), StatusCod
     let token = raw
         .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))
-        .unwrap_or(raw)
+        .ok_or(StatusCode::UNAUTHORIZED)?
         .trim();
     let expected = issue_mcp_token(&cfg.secret);
     if constant_time_eq(&expected, token) {
@@ -358,6 +360,26 @@ pub async fn serve_with_listener(
 ) -> std::io::Result<()> {
     let app = build_router(state);
     axum::serve(listener, app).await
+}
+
+pub async fn serve_with_listener_graceful(
+    listener: tokio::net::TcpListener,
+    state: McpState,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let app = build_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            while shutdown_rx.changed().await.is_ok() {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        })
+        .await
 }
 
 async fn mcp_health_handler(
@@ -415,6 +437,15 @@ async fn mcp_post_handler(
     check_origin(&headers)?;
     check_mcp_auth(&headers, &state)?;
 
+    let ct_ok = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"));
+    if !ct_ok {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
     if body.len() > MAX_MCP_BODY_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -446,7 +477,11 @@ async fn mcp_post_handler(
         let Ok(sid) = sid_hdr.to_str() else {
             return Err(StatusCode::BAD_REQUEST);
         };
-        if !sid.trim().is_empty() && !state.sessions.lock().await.iter().any(|s| s == sid.trim()) {
+        let sid_trimmed = sid.trim();
+        if sid_trimmed.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !state.sessions.lock().await.iter().any(|s| s == sid_trimmed) {
             return Err(StatusCode::NOT_FOUND);
         }
     }
@@ -463,6 +498,18 @@ async fn mcp_post_handler(
                 Value::Null,
                 -32600,
                 format!("Invalid Request: batch size exceeds limit of {MAX_MCP_BATCH_SIZE}"),
+            );
+            return Ok((StatusCode::OK, Json(err)).into_response());
+        }
+        let init_count = arr
+            .iter()
+            .filter(|m| m.get("method").and_then(|x| x.as_str()) == Some("initialize"))
+            .count();
+        if init_count > 1 {
+            let err = jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: batch may contain at most one initialize request".into(),
             );
             return Ok((StatusCode::OK, Json(err)).into_response());
         }
@@ -552,7 +599,20 @@ async fn handle_jsonrpc_message(
     };
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    if method.starts_with("notifications/") || is_notification {
+    if method.starts_with("notifications/") {
+        if let Some(req_id) = id {
+            return (
+                Some(jsonrpc_error(
+                    req_id,
+                    -32600,
+                    "Notifications must not include an 'id' field".into(),
+                )),
+                None,
+            );
+        }
+        return (None, None);
+    }
+    if is_notification {
         return (None, None);
     }
 
@@ -868,7 +928,7 @@ async fn execute_tool(name: &str, args: &Value, state: &Arc<McpState>) -> Value 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if query.is_empty() || query.len() > 256 {
+            if query.is_empty() || query.chars().count() > 256 {
                 return tool_err("'query' must be non-empty and at most 256 characters");
             }
             let filter = args
@@ -1143,7 +1203,7 @@ async fn execute_tool(name: &str, args: &Value, state: &Arc<McpState>) -> Value 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if title.is_empty() || title.len() > 150 {
+            if title.is_empty() || title.chars().count() > 150 {
                 return tool_err("'title' must be non-empty and at most 150 characters");
             }
             let description = args
@@ -2539,6 +2599,7 @@ pub fn run_stdio_bridge(
     };
     let client = match reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()
     {
@@ -2559,11 +2620,15 @@ pub fn run_stdio_bridge(
         let line = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(e) => {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 let err = jsonrpc_error(Value::Null, -32600, format!("Invalid stdin message: {e}"));
                 let _ = writeln!(out, "{err}");
                 let _ = out.flush();
                 continue;
+            }
+            Err(e) => {
+                eprintln!("pear-mcp-stdio: stdin read error: {e}");
+                break;
             }
         };
         let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
@@ -2617,17 +2682,36 @@ pub fn run_stdio_bridge(
                             token = Some(issue_mcp_token(&fresh_cfg.secret));
                         }
                     }
+                    if status == StatusCode::NOT_FOUND && session_id.is_some() {
+                        session_id = None;
+                    }
                     if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
                         return None;
                     }
                     let mut buf = Vec::new();
                     let mut truncated = false;
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        if buf.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
-                            truncated = true;
-                            break;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if buf.len().saturating_add(chunk.len()) > MAX_INNERTUBE_BYTES {
+                                    truncated = true;
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                if is_notification {
+                                    return None;
+                                }
+                                let err = jsonrpc_error(
+                                    req_id.unwrap_or(Value::Null),
+                                    -32000,
+                                    format!("RipePear MCP response read failed: {e}"),
+                                );
+                                return Some(err.to_string());
+                            }
                         }
-                        buf.extend_from_slice(&chunk);
                     }
                     if truncated {
                         if is_notification {
@@ -2664,6 +2748,9 @@ pub fn run_stdio_bridge(
                     if explicit_url.is_none() {
                         let host = format_connect_url_host(&fresh_cfg.hostname);
                         endpoint = format!("http://{host}:{}/mcp", fresh_cfg.port);
+                        if explicit_token.is_none() && !is_loopback_host(&fresh_cfg.hostname) {
+                            token = None;
+                        }
                     }
                     if is_notification {
                         return None;

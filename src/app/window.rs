@@ -375,8 +375,8 @@ fn resume_webview_if_suspended(webview: &wry::WebView, diet: &mut TrayDietState)
         return;
     }
     let was_suspended = diet.suspend_state == WebViewSuspendState::Suspended;
-    diet.suspend_state = WebViewSuspendState::Active;
     if !was_suspended {
+        diet.suspend_state = WebViewSuspendState::Active;
         return;
     }
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
@@ -385,10 +385,13 @@ fn resume_webview_if_suspended(webview: &wry::WebView, diet: &mut TrayDietState)
 
     if let Ok(wv3) = webview.webview().cast::<ICoreWebView2_3>() {
         unsafe {
-            if let Err(e) = wv3.Resume() {
-                warn!("WebView2 Resume failed: {}", e);
+            match wv3.Resume() {
+                Ok(()) => diet.suspend_state = WebViewSuspendState::Active,
+                Err(e) => warn!("WebView2 Resume failed (keeping Suspended state): {}", e),
             }
         }
+    } else {
+        diet.suspend_state = WebViewSuspendState::Active;
     }
 }
 
@@ -735,6 +738,10 @@ pub fn run(args: CliArgs) -> i32 {
             InstanceAcquisition::Primary(guard) => Some(guard),
             InstanceAcquisition::SecondaryForwarded => {
                 info!("Forwarded launch to existing RipePear instance");
+                return 0;
+            }
+            InstanceAcquisition::SecondaryForwardFailed => {
+                warn!("Existing RipePear instance is already running, but wake forwarding failed");
                 return 0;
             }
         }
@@ -1288,7 +1295,7 @@ pub fn run(args: CliArgs) -> i32 {
                                 }
                             }
                         }
-                        Err(e) => warn!("Malformed IPC message: {} ({})", e, raw),
+                        Err(e) => warn!("Malformed IPC message ({} bytes): {}", raw.len(), e),
                     },
 
                     UserEvent::Control(cmd) => match cmd {
@@ -1684,20 +1691,25 @@ pub fn run(args: CliArgs) -> i32 {
                     UserEvent::SuspendCompleted { generation, succeeded } => {
                         if diet.suspend_state == WebViewSuspendState::Suspending(generation) {
                             if succeeded {
-                                if !diet.is_window_hidden || diet.is_playing || generation != diet.suspend_generation {
-                                    diet.suspend_state = WebViewSuspendState::Suspended;
+                                diet.suspend_state = WebViewSuspendState::Suspended;
+                                if !diet.is_window_hidden
+                                    || diet.is_playing
+                                    || generation != diet.suspend_generation
+                                {
                                     resume_webview_if_suspended(&webview, &mut diet);
-                                } else {
-                                    diet.suspend_state = WebViewSuspendState::Suspended;
                                 }
                             } else {
                                 diet.suspend_state = WebViewSuspendState::Active;
                             }
-                        } else if succeeded {
+                        } else if succeeded && generation == diet.suspend_generation {
                             diet.suspend_state = WebViewSuspendState::Suspended;
-                            if !diet.is_window_hidden || diet.is_playing || generation != diet.suspend_generation {
+                            if !diet.is_window_hidden || diet.is_playing {
                                 resume_webview_if_suspended(&webview, &mut diet);
                             }
+                        } else if succeeded && matches!(diet.suspend_state, WebViewSuspendState::Active) {
+                            // A previous suspend finished late after state returned to Active; resume it cleanly.
+                            diet.suspend_state = WebViewSuspendState::Suspended;
+                            resume_webview_if_suspended(&webview, &mut diet);
                         }
                     }
 
@@ -2122,7 +2134,9 @@ fn handle_frontend_message(
         }
         FrontendMessage::OpenExternal { url } => {
             if is_safe_external_url(&url) {
-                let _ = open::that(&url);
+                std::thread::spawn(move || {
+                    let _ = open::that(&url);
+                });
             } else {
                 warn!("Blocked unsafe OpenExternal URL: {}", url);
             }
@@ -2420,6 +2434,10 @@ fn handle_frontend_message(
             });
         }
         FrontendMessage::SmokeTestReport { passed, details } => {
+            if !smoke_test {
+                warn!("Ignored SmokeTestReport IPC outside --smoke-test mode");
+                return;
+            }
             let report = serde_json::json!({
                 "passed": passed,
                 "apiServerAddr": api_bound_addr.map(|a| a.to_string()),
@@ -2493,32 +2511,48 @@ fn sanitize_plugin_config_patch(
             if let Some(scrobblers) = obj.get_mut("scrobblers").and_then(|v| v.as_object_mut()) {
                 let prev_cfg: crate::plugins::scrobbler::ScrobblerConfig =
                     config_store.plugin_config("scrobbler");
-                if let Some(lfm) = scrobblers.get_mut("lastfm").and_then(|v| v.as_object_mut())
-                    && let Some(new_root) = lfm.get("apiRoot").and_then(|v| v.as_str())
-                {
-                    if !crate::security::is_allowed_external_api_url(
-                        new_root,
-                        crate::plugins::scrobbler::ALLOWED_LASTFM_HOSTS,
-                    ) {
-                        return None;
+                if let Some(lfm) = scrobblers.get_mut("lastfm").and_then(|v| v.as_object_mut()) {
+                    let mut root_changed = false;
+                    if let Some(new_root) = lfm.get("apiRoot").and_then(|v| v.as_str()) {
+                        if !crate::security::is_allowed_external_api_url(
+                            new_root,
+                            crate::plugins::scrobbler::ALLOWED_LASTFM_HOSTS,
+                        ) {
+                            return None;
+                        }
+                        if new_root.trim() != prev_cfg.scrobblers.lastfm.api_root.trim() {
+                            // Never send previously stored session credentials to a different host.
+                            root_changed = true;
+                            lfm.insert("sessionKey".to_string(), serde_json::Value::String(String::new()));
+                            lfm.insert("token".to_string(), serde_json::Value::String(String::new()));
+                        }
                     }
-                    if new_root.trim() != prev_cfg.scrobblers.lastfm.api_root.trim() {
-                        // Never send previously stored session credentials to a different host.
-                        lfm.insert("sessionKey".to_string(), serde_json::Value::String(String::new()));
-                        lfm.insert("token".to_string(), serde_json::Value::String(String::new()));
+                    if !root_changed {
+                        for key in ["secret", "sessionKey", "token"] {
+                            if lfm.get(key).and_then(|v| v.as_str()).is_some_and(|s| s.trim().is_empty()) {
+                                lfm.remove(key);
+                            }
+                        }
                     }
                 }
-                if let Some(lb) = scrobblers.get_mut("listenbrainz").and_then(|v| v.as_object_mut())
-                    && let Some(new_root) = lb.get("apiRoot").and_then(|v| v.as_str())
-                {
-                    if !crate::security::is_allowed_external_api_url(
-                        new_root,
-                        crate::plugins::scrobbler::ALLOWED_LISTENBRAINZ_HOSTS,
-                    ) {
-                        return None;
+                if let Some(lb) = scrobblers.get_mut("listenbrainz").and_then(|v| v.as_object_mut()) {
+                    let mut root_changed = false;
+                    if let Some(new_root) = lb.get("apiRoot").and_then(|v| v.as_str()) {
+                        if !crate::security::is_allowed_external_api_url(
+                            new_root,
+                            crate::plugins::scrobbler::ALLOWED_LISTENBRAINZ_HOSTS,
+                        ) {
+                            return None;
+                        }
+                        if new_root.trim() != prev_cfg.scrobblers.listenbrainz.api_root.trim() {
+                            root_changed = true;
+                            lb.insert("token".to_string(), serde_json::Value::String(String::new()));
+                        }
                     }
-                    if new_root.trim() != prev_cfg.scrobblers.listenbrainz.api_root.trim() {
-                        lb.insert("token".to_string(), serde_json::Value::String(String::new()));
+                    if !root_changed
+                        && lb.get("token").and_then(|v| v.as_str()).is_some_and(|s| s.trim().is_empty())
+                    {
+                        lb.remove("token");
                     }
                 }
             }
@@ -2646,6 +2680,14 @@ fn apply_runtime_options(
                 *tray = AppTray::create(lang);
             } else if !cfg.options.tray {
                 *tray = None;
+                if diet.is_window_hidden {
+                    diet.is_window_hidden = false;
+                    diet.suspend_generation = diet.suspend_generation.wrapping_add(1);
+                    resume_webview_if_suspended(webview, diet);
+                    window.set_visible(true);
+                    window.set_focus();
+                    config_store.update(|c| c.options.app_visible = true);
+                }
             }
         }
         _ => {}

@@ -616,9 +616,8 @@ html.pear-album-theme ytmusic-player-bar {
 html.pear-perf-mode *,
 html.pear-perf-mode *::before,
 html.pear-perf-mode *::after {
-  animation-play-state: paused !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.001ms !important;
+  animation: none !important;
+  transition: none !important;
   backdrop-filter: none !important;
   box-shadow: none !important;
 }

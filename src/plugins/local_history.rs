@@ -247,16 +247,37 @@ impl HistoryStore {
 
     pub fn export_csv(&self) -> String {
         fn csv_cell(raw: &str) -> String {
-            let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            let trimmed = raw.trim_start();
+            let starts_formula = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+                || trimmed.starts_with(['=', '+', '-', '@']);
+            let mut sanitized = if starts_formula {
                 format!("'{raw}")
             } else {
                 raw.to_string()
             };
-            let needs_quote = neutralized.contains([',', '"', '\n', '\r']);
-            if !needs_quote {
-                return neutralized;
+            // Neutralize embedded newlines followed by spreadsheet formula triggers.
+            if sanitized.contains('\n') || sanitized.contains('\r') {
+                let mut rebuilt = String::with_capacity(sanitized.len() + 4);
+                let mut at_line_start = false;
+                for ch in sanitized.chars() {
+                    if at_line_start && matches!(ch, '=' | '+' | '-' | '@' | '\t') {
+                        rebuilt.push('\'');
+                        at_line_start = false;
+                    } else if ch != ' ' {
+                        at_line_start = false;
+                    }
+                    if ch == '\n' || ch == '\r' {
+                        at_line_start = true;
+                    }
+                    rebuilt.push(ch);
+                }
+                sanitized = rebuilt;
             }
-            let escaped = neutralized.replace('"', "\"\"");
+            let needs_quote = sanitized.contains([',', '"', '\n', '\r']);
+            if !needs_quote {
+                return sanitized;
+            }
+            let escaped = sanitized.replace('"', "\"\"");
             format!("\"{escaped}\"")
         }
 
@@ -280,6 +301,17 @@ impl HistoryStore {
     pub fn export_m3u(&self) -> String {
         let mut out = String::from("#EXTM3U\n");
         for e in &self.entries {
+            let clean_url = e.url.replace(['\r', '\n'], "");
+            let safe_url = match url::Url::parse(clean_url.trim()) {
+                Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => clean_url,
+                _ => {
+                    if crate::security::is_valid_video_id(&e.video_id) {
+                        format!("https://music.youtube.com/watch?v={}", e.video_id.trim())
+                    } else {
+                        continue;
+                    }
+                }
+            };
             let dur = if e.duration.is_finite() && e.duration > 0.0 {
                 e.duration.round() as i64
             } else {
@@ -287,8 +319,7 @@ impl HistoryStore {
             };
             let title = e.title.replace(['\r', '\n'], " ");
             let artist = e.artist.replace(['\r', '\n'], " ");
-            let url = e.url.replace(['\r', '\n'], "");
-            out.push_str(&format!("#EXTINF:{dur},{artist} - {title}\n{url}\n"));
+            out.push_str(&format!("#EXTINF:{dur},{artist} - {title}\n{safe_url}\n"));
         }
         out
     }

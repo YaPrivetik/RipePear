@@ -41,6 +41,7 @@ impl Drop for SingleInstanceGuard {
 pub enum InstanceAcquisition {
     Primary(SingleInstanceGuard),
     SecondaryForwarded,
+    SecondaryForwardFailed,
 }
 
 fn normalize_path_for_hash(config_dir: &Path) -> String {
@@ -119,10 +120,11 @@ where
                     unsafe {
                         let _ = windows::Win32::Foundation::CloseHandle(h);
                     }
-                    if !try_forward_to_existing(&port_file, forward_url) {
-                        warn!("Existing instance mutex held, but forwarding timed out");
+                    if try_forward_to_existing(&port_file, forward_url) {
+                        return InstanceAcquisition::SecondaryForwarded;
                     }
-                    return InstanceAcquisition::SecondaryForwarded;
+                    warn!("Existing instance mutex held, but forwarding failed or timed out");
+                    return InstanceAcquisition::SecondaryForwardFailed;
                 }
                 Some(h)
             }
@@ -163,9 +165,36 @@ where
                             break;
                         }
                         let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+                        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                        const MAX_WAKE_BYTES: usize = 16 * 1024;
                         let mut buf = Vec::new();
-                        if (&mut s).take(16 * 1024).read_to_end(&mut buf).is_err() {
+                        let mut chunk = [0u8; 2048];
+                        let mut failed = false;
+                        loop {
+                            if std::time::Instant::now() >= deadline {
+                                warn!("Timed out reading single-instance wake payload");
+                                failed = true;
+                                break;
+                            }
+                            match s.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if buf.len().saturating_add(n) > MAX_WAKE_BYTES {
+                                        warn!("Rejected oversized single-instance wake payload (>16 KiB)");
+                                        failed = true;
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&chunk[..n]);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
                             continue;
                         }
                         let Ok(text) = String::from_utf8(buf) else {
@@ -225,11 +254,18 @@ fn try_forward_to_existing(port_file: &Path, forward_url: Option<&str>) -> bool 
             let token_opt = lines.next().map(|s| s.trim().to_string());
 
             if let Some(port) = port_opt {
+                let Some(tok) = token_opt.filter(|t| !t.is_empty()) else {
+                    warn!("Refusing to forward wake message: missing token in instance.port");
+                    if attempt < 9 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    continue;
+                };
                 #[cfg(windows)]
-                {
-                    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+                if let Some(pid) = pid_opt {
+                    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
                     unsafe {
-                        let _ = AllowSetForegroundWindow(pid_opt.unwrap_or(ASFW_ANY));
+                        let _ = AllowSetForegroundWindow(pid);
                     }
                 }
                 #[cfg(not(windows))]
@@ -240,10 +276,7 @@ fn try_forward_to_existing(port_file: &Path, forward_url: Option<&str>) -> bool 
                 {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                     let body = forward_url.unwrap_or("FOCUS");
-                    let payload = match token_opt {
-                        Some(tok) if !tok.is_empty() => format!("{tok}\n{body}"),
-                        _ => body.to_string(),
-                    };
+                    let payload = format!("{tok}\n{body}");
                     if stream.write_all(payload.as_bytes()).is_ok() {
                         return true;
                     }

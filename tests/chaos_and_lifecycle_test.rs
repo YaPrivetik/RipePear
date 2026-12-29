@@ -332,7 +332,9 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         let _ = wake_tx.try_send(u);
     }) {
         InstanceAcquisition::Primary(g) => g,
-        InstanceAcquisition::SecondaryForwarded => panic!("expected primary acquisition"),
+        InstanceAcquisition::SecondaryForwarded | InstanceAcquisition::SecondaryForwardFailed => {
+            panic!("expected primary acquisition")
+        }
     };
 
     let long_unicode_url = format!(
@@ -356,6 +358,38 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         .unwrap()
         .unwrap();
     assert_eq!(received.as_deref(), Some(long_unicode_url.as_str()));
+
+    // BUG-020: oversized (>16 KiB) wake payload must be rejected, not silently truncated
+    let port_raw = std::fs::read_to_string(si_dir.join("instance.port")).unwrap();
+    let mut lines = port_raw.lines();
+    let port: u16 = lines.next().unwrap().trim().parse().unwrap();
+    let _pid = lines.next().unwrap();
+    let tok = lines.next().unwrap().trim().to_string();
+    {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let big = format!("{tok}\nhttps://music.youtube.com/watch?v={}\n", "a".repeat(20_000));
+        let _ = s.write_all(big.as_bytes());
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), wake_rx.recv())
+            .await
+            .is_err(),
+        "oversized wake payload must be rejected instead of truncated"
+    );
+
+    // BUG-020: missing token in instance.port must fail forwarding instead of reporting SecondaryForwarded
+    std::fs::write(si_dir.join("instance.port"), format!("{port}\n9999\n")).unwrap();
+    let si_dir_3 = si_dir.clone();
+    let res3_failed = tokio::task::spawn_blocking(move || {
+        matches!(
+            single_instance::acquire_or_forward(&si_dir_3, Some("https://music.youtube.com/"), |_| {}),
+            InstanceAcquisition::SecondaryForwardFailed
+        )
+    })
+    .await
+    .unwrap();
+    assert!(res3_failed, "tokenless instance.port must not claim SecondaryForwarded");
 
     drop(guard);
     assert!(!si_dir.join("instance.port").exists());

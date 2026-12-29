@@ -17,7 +17,9 @@
     lastDarkThemeId: null,
     lastLang: null,
     eqTimer: null,
+    eqFlushFn: null,
     histTimer: null,
+    histQuery: "",
     docKeyHandlerBound: false,
   };
 
@@ -41,7 +43,9 @@
     for (const key of Object.keys(patch)) {
       if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
       const val = patch[key];
-      if (val && typeof val === "object" && !Array.isArray(val)) {
+      if (val === null) {
+        delete dst[key];
+      } else if (val && typeof val === "object" && !Array.isArray(val)) {
         dst[key] = deepMerge(dst[key], val);
       } else {
         dst[key] = val;
@@ -246,6 +250,13 @@
     input.placeholder = L("Нажмите клавиши...", "Press keys...");
     input.value = value || "";
     input.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        return;
+      }
+      if (e.key === "Escape") {
+        input.blur();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Backspace" || e.key === "Delete") {
@@ -771,6 +782,7 @@
           clearTimeout(state.eqTimer);
           state.eqTimer = null;
         }
+        state.eqFlushFn = null;
         const patch = { bands: bands.slice(), preampDb };
         if (presetName !== undefined) patch.preset = presetName;
         patchFn(patch);
@@ -813,6 +825,7 @@
         preampLabel.textContent = `${L("Предусиление", "Preamp")}: ${preampDb >= 0 ? "+" : ""}${preampDb} dB`;
         syncLive();
         clearTimeout(state.eqTimer);
+        state.eqFlushFn = () => flushEq(undefined);
         state.eqTimer = setTimeout(() => flushEq(undefined), 180);
       });
       preampSlider.addEventListener("change", () => flushEq(undefined));
@@ -833,6 +846,7 @@
           presetSel.value = "";
           syncLive();
           clearTimeout(state.eqTimer);
+          state.eqFlushFn = () => flushEq("");
           state.eqTimer = setTimeout(() => flushEq(""), 180);
         });
         slider.addEventListener("change", () => flushEq(""));
@@ -906,7 +920,7 @@
       lfmGrid.appendChild(secretField);
 
       const lfmUrlField = el("div", "pear-field");
-      lfmUrlField.appendChild(el("span", "", L("API-адрес Last.fm (или Libre.fm)", "Last.fm API Root (Custom / Libre.fm)")));
+      lfmUrlField.appendChild(el("span", "", L("API-адрес Last.fm / Libre.fm", "Last.fm / Libre.fm API Root")));
       const lfmUrlIn = el("input", "pear-input");
       lfmUrlIn.value = lfm.apiRoot || "https://ws.audioscrobbler.com/2.0/";
       lfmUrlIn.addEventListener("change", () => {
@@ -960,7 +974,7 @@
       lbGrid.appendChild(lbField);
 
       const lbUrlField = el("div", "pear-field");
-      lbUrlField.appendChild(el("span", "", L("API-адрес ListenBrainz (или Maloja)", "ListenBrainz API URL (Custom / Maloja)")));
+      lbUrlField.appendChild(el("span", "", L("API-адрес ListenBrainz", "ListenBrainz API URL")));
       const lbUrlIn = el("input", "pear-input");
       lbUrlIn.value = lb.apiRoot || "https://api.listenbrainz.org/1/submit-listens";
       lbUrlIn.addEventListener("change", () => {
@@ -1383,7 +1397,7 @@
           del.setAttribute("aria-label", L("Удалить профиль", "Remove profile"));
           del.addEventListener("click", () => {
             delete profiles[sid];
-            patchFn({ profiles });
+            patchFn({ profiles: { [sid]: null } });
             renderBody();
           });
           chip.appendChild(del);
@@ -1472,10 +1486,12 @@
       const filterIn = el("input", "pear-input");
       filterIn.style.flex = "1";
       filterIn.placeholder = L("Поиск по истории...", "Filter history...");
+      filterIn.value = state.histQuery || "";
       filterIn.addEventListener("input", () => {
+        state.histQuery = filterIn.value;
         clearTimeout(state.histTimer);
         state.histTimer = setTimeout(() => {
-          sendIpc({ type: "requestHistory", query: filterIn.value, limit: 80 });
+          sendIpc({ type: "requestHistory", query: state.histQuery || "", limit: 80 });
         }, 150);
       });
       for (const fmt of ["json", "csv", "m3u"]) {
@@ -1500,7 +1516,7 @@
       renderHistoryListInto(histList, getRuntimeStatus().history);
       box.appendChild(histList);
 
-      sendIpc({ type: "requestHistory", query: "", limit: 80 });
+      sendIpc({ type: "requestHistory", query: state.histQuery || "", limit: 80 });
       return box;
     }
 
@@ -2055,7 +2071,7 @@
     const info = el("div", "pear-card-info");
     info.appendChild(el("div", "pear-card-title", "RipePear"));
     info.appendChild(el("div", "pear-card-desc", L("Нативный клиент YouTube Music на tao, wry (WebView2), Tokio и Axum.", "Native tao, wry (WebView2), Tokio, and Axum client for YouTube Music.")));
-    info.appendChild(el("div", "pear-card-desc", L("Версия: ", "Version: ") + ((state.bootstrap && state.bootstrap.version) || "0.4.0")));
+    info.appendChild(el("div", "pear-card-desc", L("Версия: ", "Version: ") + ((state.bootstrap && state.bootstrap.version) || "0.5.0")));
     const st = state.ctrl && state.ctrl.getState ? state.ctrl.getState() : null;
     if (st && st.currentSong) {
       info.appendChild(el("div", "pear-card-desc", L("Текущий трек: ", "Current track: ") + st.currentSong.title + " - " + st.currentSong.artist));
@@ -2145,8 +2161,11 @@
   function renderBody(resetScroll) {
     if (!state.overlay) return;
     if (state.eqTimer) {
+      const flush = state.eqFlushFn;
       clearTimeout(state.eqTimer);
       state.eqTimer = null;
+      state.eqFlushFn = null;
+      if (typeof flush === "function") flush();
     }
     if (state.histTimer) {
       clearTimeout(state.histTimer);
@@ -2374,7 +2393,7 @@
     brand.appendChild(createBrandLogoSvg("pear-brand-icon"));
     const brandText = el("div", "pear-brand-text");
     brandText.appendChild(el("span", "pear-brand-name", "RipePear"));
-    brandText.appendChild(el("span", "pear-brand-ver", "v" + ((state.bootstrap && state.bootstrap.version) || "0.4.0")));
+    brandText.appendChild(el("span", "pear-brand-ver", "v" + ((state.bootstrap && state.bootstrap.version) || "0.5.0")));
     brand.appendChild(brandText);
     rail.appendChild(brand);
 
@@ -2490,7 +2509,9 @@
       if (rtStatus.miniPlayerActive) sendIpc({ type: "setMiniPlayer", enabled: false });
       if (rtStatus.pipModeActive) sendIpc({ type: "setPipMode", enabled: false });
       state.cachedAudioDevices = null;
-      state.lastFocused = document.activeElement;
+      if (!state.overlay || state.overlay.classList.contains("hidden")) {
+        state.lastFocused = document.activeElement;
+      }
       ensureModal();
       if (!state.overlay) return;
       renderBody(true);
@@ -2504,8 +2525,11 @@
     },
     close() {
       if (state.eqTimer) {
+        const flush = state.eqFlushFn;
         clearTimeout(state.eqTimer);
         state.eqTimer = null;
+        state.eqFlushFn = null;
+        if (typeof flush === "function") flush();
       }
       if (state.histTimer) {
         clearTimeout(state.histTimer);

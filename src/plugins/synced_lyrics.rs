@@ -177,7 +177,7 @@ fn encode_path_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         let is_unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~');
+            || matches!(byte, b'-' | b'_' | b'~');
         if is_unreserved {
             out.push(byte as char);
         } else {
@@ -284,7 +284,16 @@ impl LyricsClient {
             });
         }
 
-        let key = format!("{}|{}|{}|{}", source_norm, cfg.api_url, artist, title);
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            source_norm,
+            cfg.api_url,
+            artist,
+            title,
+            album.unwrap_or(""),
+            duration.round() as i64,
+            cfg.show_lyrics_even_if_inexact
+        );
         if let Some(cached) = self.cache.read().await.get(&key) {
             let mut copy = cached.clone();
             copy.video_id = video_id.to_string();
@@ -305,7 +314,10 @@ impl LyricsClient {
                     .await
                 {
                     Ok(res) if has_lyrics(&res) => res,
-                    Ok(_) | Err(_) => {
+                    lrclib_miss => {
+                        if lrclib_miss.is_err() {
+                            had_network_error = true;
+                        }
                         match self.fetch_from_netease(video_id, title, artist).await {
                             Ok(res) if has_lyrics(&res) => res,
                             Ok(_) => {

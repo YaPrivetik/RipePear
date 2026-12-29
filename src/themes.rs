@@ -826,13 +826,28 @@ ytmusic-chip-cloud-chip-renderer[is-selected] a.ytmusic-chip-cloud-chip-renderer
 }
 
 .pear-toggle {
-  background: #cfc9bd !important;
-  border-color: rgba(24, 23, 21, 0.18) !important;
+  background: #8a8377 !important;
+  border-color: rgba(24, 23, 21, 0.35) !important;
+}
+
+.pear-toggle-thumb {
+  background: #ffffff !important;
+  border: 1px solid rgba(24, 23, 21, 0.25) !important;
 }
 
 .pear-toggle.on {
   background: #246b45 !important;
   border-color: #246b45 !important;
+}
+
+.pear-pip-btn--primary {
+  background: #246b45 !important;
+  border-color: #246b45 !important;
+  color: #f6f4ef !important;
+}
+
+.pear-lyric-state--error {
+  color: #b91c1c !important;
 }
 
 .pear-status-banner--ok {
@@ -870,6 +885,12 @@ ytmusic-chip-cloud-chip-renderer[is-selected] a.ytmusic-chip-cloud-chip-renderer
 .pear-nav-btn:hover,
 .pear-pill-btn:hover {
   background: rgba(24, 23, 21, 0.12) !important;
+}
+
+.pear-pill-btn.is-active {
+  background: rgba(36, 107, 69, 0.16) !important;
+  border-color: #246b45 !important;
+  color: #16442b !important;
 }
 
 .pear-nav-btn--pear {

@@ -49,11 +49,14 @@ fn trim_and_guard_stem(raw: &str) -> String {
     if final_stem.is_empty() {
         return "track".to_string();
     }
-    let stem = final_stem.split('.').next().unwrap_or("");
+    let stem = final_stem.split('.').next().unwrap_or("").trim_end();
     let upper = stem.to_ascii_uppercase();
     let is_windows_reserved = matches!(
         upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "PRN"
             | "AUX"
             | "NUL"
@@ -284,7 +287,8 @@ where
 
     on_progress(0.0, "starting");
     let mut last_pct: f32 = -5.0;
-    let mut lines = stdout_pipe.map(|p| BufReader::new(p).lines());
+    let mut stdout_reader = stdout_pipe.map(BufReader::new);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
 
     let status = loop {
@@ -303,14 +307,22 @@ where
                     return Err("Download cancelled".to_string());
                 }
             }
-            line_res = async {
-                match &mut lines {
-                    Some(reader) => reader.next_line().await,
+            read_res = async {
+                match &mut stdout_reader {
+                    Some(reader) => {
+                        line_buf.clear();
+                        let mut take = reader.take(64 * 1024);
+                        take.read_until(b'\n', &mut line_buf).await
+                    }
                     None => std::future::pending().await,
                 }
             } => {
-                match line_res {
-                    Ok(Some(line)) => {
+                match read_res {
+                    Ok(0) => {
+                        stdout_reader = None;
+                    }
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&line_buf);
                         if let Some(pct) = parse_yt_dlp_progress(&line) {
                             if (pct - last_pct).abs() >= 5.0 || pct >= 99.9 {
                                 last_pct = pct;
@@ -320,24 +332,33 @@ where
                             on_progress(99.0, "converting");
                         }
                     }
-                    Ok(None) => {
-                        lines = None;
-                    }
                     Err(_) => {
-                        lines = None;
+                        stdout_reader = None;
                     }
                 }
             }
-            wait_res = child.wait(), if lines.is_none() => {
+            wait_res = child.wait(), if stdout_reader.is_none() => {
                 break wait_res.map_err(|e| format!("yt-dlp wait failed: {e}"))?;
             }
         }
     };
 
     if status.success() {
+        stderr_task.abort();
         let final_path = folder.join(format!("{base_name}.{fmt}"));
-        info!("Downloaded track to {:?}", final_path);
-        Ok(final_path)
+        let check_path = final_path.clone();
+        let ok_file = tokio::task::spawn_blocking(move || {
+            std::fs::metadata(&check_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+        .await
+        .unwrap_or(false);
+        if ok_file {
+            info!("Downloaded track to {:?}", final_path);
+            Ok(final_path)
+        } else {
+            warn!("yt-dlp exited 0 but expected output file is missing or empty: {:?}", final_path);
+            Err("yt-dlp finished without creating expected output file".to_string())
+        }
     } else {
         let stderr_bytes = stderr_task.await.unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr_bytes);

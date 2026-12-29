@@ -87,10 +87,11 @@ pub fn protect_secret_at_rest(plain: &str) -> String {
 }
 
 /// Decrypts a `dpapi:`-prefixed secret string via Windows DPAPI (`CryptUnprotectData`).
-/// Plaintext legacy values pass through untouched.
-pub fn unprotect_secret_at_rest(stored: &str) -> String {
+/// Plaintext legacy values pass through untouched as `Ok`.
+/// Unreadable `dpapi:` blobs return `Err(reason)` so callers can preserve the raw blob on disk.
+pub fn try_unprotect_secret_at_rest(stored: &str) -> Result<String, &'static str> {
     let Some(hex_part) = stored.strip_prefix(DPAPI_PREFIX) else {
-        return stored.to_string();
+        return Ok(stored.to_string());
     };
     #[cfg(windows)]
     {
@@ -99,10 +100,10 @@ pub fn unprotect_secret_at_rest(stored: &str) -> String {
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
         };
         let Some(mut cipher) = hex_decode(hex_part) else {
-            return String::new();
+            return Err("invalid dpapi hex");
         };
         let Ok(cb_data) = u32::try_from(cipher.len()) else {
-            return String::new();
+            return Err("dpapi blob too large");
         };
         let data_in = CRYPT_INTEGER_BLOB {
             cbData: cb_data,
@@ -122,7 +123,7 @@ pub fn unprotect_secret_at_rest(stored: &str) -> String {
             .is_ok()
         };
         if !ok || data_out.pbData.is_null() {
-            return String::new();
+            return Err("CryptUnprotectData failed");
         }
         let plain = unsafe {
             std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
@@ -132,12 +133,24 @@ pub fn unprotect_secret_at_rest(stored: &str) -> String {
                 data_out.pbData as *mut std::ffi::c_void,
             )));
         }
-        String::from_utf8(plain).unwrap_or_default()
+        String::from_utf8(plain).map_err(|_| "dpapi plaintext is not valid UTF-8")
     }
     #[cfg(not(windows))]
     {
         let _ = hex_part;
-        String::new()
+        Err("dpapi unavailable on non-Windows platform")
+    }
+}
+
+/// Decrypts a `dpapi:`-prefixed secret string via Windows DPAPI (`CryptUnprotectData`).
+/// Plaintext legacy values pass through untouched.
+pub fn unprotect_secret_at_rest(stored: &str) -> String {
+    match try_unprotect_secret_at_rest(stored) {
+        Ok(val) => val,
+        Err(reason) => {
+            tracing::warn!("Failed to decrypt DPAPI secret: {}", reason);
+            String::new()
+        }
     }
 }
 
@@ -307,7 +320,17 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_prefix: &str) -> std::i
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
-/// Returns true only for safe local directory paths (no UNC, traversal, leading `-`, or drive-relative).
+fn has_ntfs_ads_colon(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let start = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    raw[start..].contains(':')
+}
+
+/// Returns true only for safe local directory paths (no UNC, traversal, leading `-`, ADS, or drive-relative).
 pub fn is_safe_local_dir_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('-') {
@@ -322,6 +345,9 @@ pub fn is_safe_local_dir_path(raw: &str) -> bool {
         if bytes.len() < 3 || (bytes[2] != b'\\' && bytes[2] != b'/') {
             return false;
         }
+    }
+    if has_ntfs_ads_colon(trimmed) {
+        return false;
     }
     let path = PathBuf::from(trimmed);
     for comp in path.components() {
@@ -338,6 +364,9 @@ pub fn is_unc_or_traversal_path(raw: &str) -> bool {
         return true;
     }
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    if has_ntfs_ads_colon(trimmed) {
         return true;
     }
     Path::new(trimmed)
@@ -380,12 +409,15 @@ pub fn redact_proxy_url(raw: &str) -> (String, bool) {
     (out, had_auth)
 }
 
-/// Validates that an external API URL uses HTTPS and matches an allowed host (exact or subdomain).
+/// Validates that an external API URL uses HTTPS on default port 443 and matches an exact allowed host.
 pub fn is_allowed_external_api_url(raw: &str, allowed_hosts: &[&str]) -> bool {
     let Ok(parsed) = Url::parse(raw.trim()) else {
         return false;
     };
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if !matches!(parsed.port(), None | Some(443)) {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -394,7 +426,7 @@ pub fn is_allowed_external_api_url(raw: &str, allowed_hosts: &[&str]) -> bool {
     let lower = host.to_ascii_lowercase();
     allowed_hosts
         .iter()
-        .any(|h| lower == *h || lower.ends_with(&format!(".{h}")))
+        .any(|h| lower == h.to_ascii_lowercase())
 }
 
 pub fn is_loopback_http_url(raw: &str) -> bool {
@@ -413,19 +445,29 @@ pub fn is_loopback_http_url(raw: &str) -> bool {
 /// Validates HTTP `Host` header against loopback names when bound to loopback.
 pub fn is_valid_loopback_host_header(raw: &str) -> bool {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
+    let parse_port = |port: &str| -> bool {
+        !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+    };
     let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((ipv6, after)) = rest.split_once(']') else {
             return false;
         };
-        if !after.is_empty() && !after.starts_with(':') {
-            return false;
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !parse_port(port) {
+                return false;
+            }
         }
         ipv6
-    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+    } else if let Some((h, port)) = trimmed.split_once(':') {
+        if port.contains(':') || !parse_port(port) {
             return false;
         }
         h

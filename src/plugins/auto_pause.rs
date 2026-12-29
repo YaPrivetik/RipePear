@@ -370,11 +370,9 @@ pub fn start_windows_session_monitor(
             let _ = ready_tx.send(hwnd.0 as usize);
 
             let mut msg = MSG::default();
-            let last_ret;
             loop {
                 let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
                 if ret <= 0 {
-                    last_ret = ret;
                     break;
                 }
                 unsafe {
@@ -383,14 +381,13 @@ pub fn start_windows_session_monitor(
                 }
             }
 
-            if last_ret < 0 {
-                // GetMessageW errored before WM_DESTROY ran; clean up HWND registration here.
-                unsafe {
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+                if IsWindow(Some(hwnd)).as_bool() {
                     let _ = WTSUnRegisterSessionNotification(hwnd);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
                 }
-            }
-            unsafe {
                 drop(Box::from_raw(tx_ptr));
             }
         })

@@ -164,7 +164,10 @@
       const v = document.querySelector("video");
       if (v) v.volume = sleepState.preFadeVol;
     }
-    window.__PEAR_INTERNAL_FADE__ = false;
+    window.__PEAR_SLEEP_FADE_ACTIVE__ = false;
+    if (!window.__PEAR_CROSSFADE_ACTIVE__) {
+      window.__PEAR_INTERNAL_FADE__ = false;
+    }
     sleepState.mode = "off";
     sleepState.endAtMs = 0;
     sleepState.totalMs = 0;
@@ -211,8 +214,13 @@
         const v = document.querySelector("video");
         if (v) {
           if (sleepState.preFadeVol === null) sleepState.preFadeVol = v.volume;
+          window.__PEAR_SLEEP_FADE_ACTIVE__ = true;
           window.__PEAR_INTERNAL_FADE__ = true;
-          v.volume = Math.max(0.02, sleepState.preFadeVol * (remMs / 10_000));
+          if (sleepState.preFadeVol <= 0.001) {
+            v.volume = 0;
+          } else {
+            v.volume = Math.min(sleepState.preFadeVol, Math.max(0, sleepState.preFadeVol * (remMs / 10_000)));
+          }
         }
       }
     };
@@ -722,7 +730,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (!isEnabled("command-palette")) return;
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key || "").toLowerCase() === "k") {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.code === "KeyK" || (e.key || "").toLowerCase() === "k")) {
       e.preventDefault();
       if (paletteState.overlay && !paletteState.overlay.classList.contains("hidden")) {
         closeCommandPalette();
@@ -818,7 +826,7 @@
     normEmaDb = normEmaDb * 0.85 + currentDb * 0.15;
 
     const cfg = pCfg("loudness-normalization");
-    const targetDb = Number(cfg.targetLufs || -14);
+    const targetDb = Number.isFinite(Number(cfg.targetLufs)) ? Number(cfg.targetLufs) : -14;
     const maxBoostDb = Math.max(0, Math.min(12, Number(cfg.maxBoostDb ?? 6)));
     const gainDb = Math.max(-12, Math.min(maxBoostDb, targetDb - normEmaDb));
     const linearGain = Math.pow(10, gainDb / 20);
@@ -832,7 +840,7 @@
     const strip = Boolean(pCfg("quick-track-actions").stripMusicSubdomain);
     const host = strip ? "https://www.youtube.com" : "https://music.youtube.com";
     const tPart = typeof timestampSec === "number" && timestampSec > 0 ? `&t=${Math.floor(timestampSec)}` : "";
-    return `${host}/watch?v=${videoId}${tPart}`;
+    return `${host}/watch?v=${encodeURIComponent(videoId || "")}${tPart}`;
   }
 
   function copyCurrentTrackText() {
@@ -1051,8 +1059,13 @@
             const setB = el("button", "pear-btn", abState.b !== null ? `B: ${formatTime(abState.b)}` : L("Точка B", "Set B"));
             setB.type = "button";
             setB.addEventListener("click", () => {
-              abState.b = cur;
               if (abState.a === null) abState.a = 0;
+              if (cur <= abState.a) {
+                abState.b = abState.a;
+                abState.a = cur;
+              } else {
+                abState.b = cur;
+              }
               renderAbProgressMarker();
               closePopover();
             });

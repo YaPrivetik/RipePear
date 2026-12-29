@@ -190,7 +190,7 @@ pub fn catalog() -> &'static [PluginDescriptor] {
             description: "Adds a quick Picture-in-Picture toggle button to the player bar.",
             description_ru: "Добавляет в панель плеера кнопку плавающего окна видео (PiP).",
             category: PluginCategory::CoreUi,
-            runtime: PluginRuntime::Frontend,
+            runtime: PluginRuntime::Hybrid,
             default_enabled: false,
         },
         PluginDescriptor {

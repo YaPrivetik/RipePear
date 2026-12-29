@@ -59,6 +59,10 @@ fn generate_random_secret_hex() -> String {
 }
 
 pub fn ensure_secret(config_store: &ConfigStore) -> String {
+    if config_store.has_preserved_dpapi_blob("plugins.api-server.secret") {
+        warn!("API server secret could not be decrypted from DPAPI; refusing to overwrite preserved blob");
+        return String::new();
+    }
     let cur: ApiServerConfig = config_store.plugin_config("api-server");
     if !cur.secret.trim().is_empty() && cur.secret != LEGACY_DEFAULT_SECRET {
         return cur.secret;
@@ -105,17 +109,10 @@ pub fn register_client_and_issue_token(
 }
 
 fn reject_browser_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
-    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
-        return Ok(());
-    };
-    let Ok(raw) = origin.to_str() else {
+    if headers.contains_key(axum::http::header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
-    };
-    if raw.eq_ignore_ascii_case("https://music.youtube.com") {
-        Ok(())
-    } else {
-        Err(StatusCode::FORBIDDEN)
     }
+    Ok(())
 }
 
 async fn guard_host_and_origin(
@@ -124,9 +121,14 @@ async fn guard_host_and_origin(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
-    if crate::security::is_loopback_host(&cfg.hostname)
-        && let Some(host_hdr) = req.headers().get(axum::http::header::HOST)
-    {
+    if crate::security::is_loopback_host(&cfg.hostname) {
+        let mut hosts = req.headers().get_all(axum::http::header::HOST).iter();
+        let Some(host_hdr) = hosts.next() else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if hosts.next().is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let Ok(host_str) = host_hdr.to_str() else {
             return Err(StatusCode::FORBIDDEN);
         };
@@ -136,6 +138,29 @@ async fn guard_host_and_origin(
     }
     reject_browser_origin(req.headers())?;
     Ok(next.run(req).await)
+}
+
+pub fn validate_remote_command(cmd: &PlayerControlCommand) -> Result<(), &'static str> {
+    match cmd {
+        PlayerControlCommand::SetVolume(v) if *v > 100 => Err("volume must be 0..=100"),
+        PlayerControlCommand::SeekTo(s) if !s.is_finite() || !(0.0..=86_400.0).contains(s) => {
+            Err("seconds must be finite and within 0..=86400")
+        }
+        PlayerControlCommand::Search(q) => {
+            let trimmed = q.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 256 {
+                Err("search query must be 1..=256 characters")
+            } else {
+                Ok(())
+            }
+        }
+        PlayerControlCommand::PlayPlaylist(pid)
+            if !crate::security::is_valid_playlist_id(pid) =>
+        {
+            Err("invalid playlistId")
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn is_allowed_remote_command(cmd: &PlayerControlCommand) -> bool {
@@ -218,7 +243,7 @@ fn check_auth(headers: &HeaderMap, state: &ApiState) -> Result<(), StatusCode> {
     let token = raw
         .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))
-        .unwrap_or(raw)
+        .ok_or(StatusCode::UNAUTHORIZED)?
         .trim();
 
     if cfg
@@ -358,6 +383,27 @@ pub async fn serve_with_listener_options(
 ) -> std::io::Result<()> {
     let app = build_router_with_options(state, headless);
     axum::serve(listener, app).await
+}
+
+pub async fn serve_with_listener_graceful(
+    listener: tokio::net::TcpListener,
+    state: ApiState,
+    headless: bool,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let app = build_router_with_options(state, headless);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            while shutdown_rx.changed().await.is_ok() {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        })
+        .await
 }
 
 async fn health_handler(State(state): State<Arc<ApiState>>) -> impl IntoResponse {
@@ -757,7 +803,7 @@ async fn search_handler(
 ) -> Result<StatusCode, StatusCode> {
     check_auth(&headers, &state)?;
     let query = body.query.trim();
-    if query.is_empty() || query.len() > 256 {
+    if query.is_empty() || query.chars().count() > 256 {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(dispatch_cmd(
@@ -850,6 +896,14 @@ async fn handle_ws(
                         if let Ok(cmd) = serde_json::from_str::<PlayerControlCommand>(&txt)
                             && is_allowed_remote_command(&cmd)
                         {
+                            if let Err(msg) = validate_remote_command(&cmd) {
+                                let err = serde_json::json!({ "type": "ERROR", "status": 400, "message": msg });
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    socket.send(Message::Text(err.to_string().into())),
+                                ).await;
+                                continue;
+                            }
                             let status = dispatch_cmd(&state, cmd, headless);
                             if status != StatusCode::NO_CONTENT {
                                 let msg = if headless {

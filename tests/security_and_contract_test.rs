@@ -677,8 +677,303 @@ fn frontend_backend_security_and_schema_contracts() {
     assert!(bridge.contains("#button-shape-like"));
     assert!(bridge.contains("repeat-mode"));
     assert!(bridge.contains("navigator.sendBeacon"));
-    assert!(plugins_css.contains("animation-play-state: paused !important"));
+    assert!(plugins_css.contains("animation: none !important"));
+    assert!(!plugins_css.contains("animation-play-state: paused !important"));
 
     // 6. Verify PluginRuntimeManager channel smoke compile link
     let _unused: Option<PlayerControlCommand> = None;
+}
+
+#[test]
+fn bug_002_007_019_025_config_dpapi_preservation_and_migration() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "options": { "autoUpdates": false, "proxy": "dpapi:NOTHEX!!!" },
+            "plugins": {
+                "api-server": { "enabled": true, "secret": "dpapi:deadbeef00112233" },
+                "mcp-server": { "enabled": true, "secret": "dpapi:cafebabe44556677" },
+                "scrobbler": {
+                    "scrobblers": {
+                        "lastfm": { "secret": "s1", "sessionKey": "k1", "token": "plain-lfm-tok-test" }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let store = ConfigStore::load_from_dir(tmp.path());
+    // Plaintext lastfm.token must be migrated to DPAPI on startup, while unreadable blobs stay intact
+    let raw_after = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!raw_after.contains("plain-lfm-tok-test"), "lastfm.token stayed plaintext");
+    assert!(raw_after.contains("dpapi:NOTHEX!!!"), "corrupt proxy blob was wiped");
+    assert!(raw_after.contains("dpapi:deadbeef00112233"), "corrupt api secret blob was wiped");
+    assert!(raw_after.contains("dpapi:cafebabe44556677"), "corrupt mcp secret blob was wiped");
+    // ensure_secret / ensure_mcp_secret must refuse to overwrite unreadable preserved blobs
+    assert!(api_server::ensure_secret(&store).is_empty());
+    assert!(mcp_server::ensure_mcp_secret(&store).is_empty());
+    store.update(|c| c.window_size.width = 1280);
+    let raw_saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw_saved.contains("dpapi:NOTHEX!!!"));
+    assert!(raw_saved.contains("dpapi:deadbeef00112233"));
+    assert!(raw_saved.contains("dpapi:cafebabe44556677"));
+
+    // BUG-025: invalid option JSON type must not bump version
+    let v0 = store.version();
+    assert!(!store.set_option_value("alwaysOnTop", &json!("not-a-bool")));
+    assert_eq!(store.version(), v0);
+
+    // BUG-013: merge_json null deletes key
+    let mut target = json!({ "profiles": { "dev1": { "label": "HP" }, "dev2": { "label": "Spk" } } });
+    ripepear::config::merge_json(&mut target, &json!({ "profiles": { "dev1": null } }));
+    assert!(target["profiles"].get("dev1").is_none());
+    assert!(target["profiles"].get("dev2").is_some());
+
+    // BUG-019: second corrupt config rotates old backup instead of dropping new corrupt data
+    let dc = TempDir::new().unwrap();
+    std::fs::write(dc.path().join("config.json.corrupt"), "{OLD_CORRUPT}").unwrap();
+    std::fs::write(dc.path().join("config.json"), "{NEW_CORRUPT_DATA}").unwrap();
+    let _dc_store = ConfigStore::load_from_dir(dc.path());
+    let cur_corrupt = std::fs::read_to_string(dc.path().join("config.json.corrupt")).unwrap();
+    assert_eq!(cur_corrupt, "{NEW_CORRUPT_DATA}");
+    let has_old_rotated = std::fs::read_dir(dc.path())
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("config.json.corrupt.")
+                && std::fs::read_to_string(e.path()).ok().as_deref() == Some("{OLD_CORRUPT}")
+        });
+    assert!(has_old_rotated, "previous corrupt backup should be rotated");
+}
+
+#[test]
+fn bug_010_026_027_028_security_and_history_and_downloader_regressions() {
+    // BUG-010: Host header strict port parsing
+    assert!(security::is_valid_loopback_host_header("127.0.0.1:26538"));
+    assert!(security::is_valid_loopback_host_header("[::1]:26538"));
+    assert!(security::is_valid_loopback_host_header("[::1]"));
+    assert!(!security::is_valid_loopback_host_header("[::1]:abc"));
+    assert!(!security::is_valid_loopback_host_header("[::1]:"));
+    assert!(!security::is_valid_loopback_host_header("127.0.0.1:99999"));
+    assert!(!security::is_valid_loopback_host_header("127.0.0.1:0"));
+    assert!(!security::is_valid_loopback_host_header("localhost:1:2"));
+
+    // BUG-027: ADS path & reserved stems
+    assert!(!security::is_safe_local_dir_path(r"C:\Music:stream"));
+    assert!(security::is_unc_or_traversal_path(r"C:\Themes\dark.css:stream"));
+    assert_eq!(ripepear::plugins::downloader::sanitize_filename("CON .mp3"), "_CON .mp3");
+    assert_eq!(ripepear::plugins::downloader::sanitize_filename("CONIN$"), "_CONIN$");
+    assert_eq!(ripepear::plugins::downloader::sanitize_filename("CONOUT$"), "_CONOUT$");
+
+    // BUG-028: exact host and default HTTPS port
+    assert!(security::is_allowed_external_api_url(
+        "https://lrclib.net/api/get",
+        &["lrclib.net"]
+    ));
+    assert!(security::is_allowed_external_api_url(
+        "https://lrclib.net:443/api/get",
+        &["lrclib.net"]
+    ));
+    assert!(!security::is_allowed_external_api_url(
+        "https://sub.lrclib.net/api/get",
+        &["lrclib.net"]
+    ));
+    assert!(!security::is_allowed_external_api_url(
+        "https://lrclib.net:8443/api/get",
+        &["lrclib.net"]
+    ));
+
+    // BUG-026: CSV leading space/newline formula guard & M3U scheme guard
+    let tmp = TempDir::new().unwrap();
+    let mut store = HistoryStore::load(tmp.path().join("history.json"));
+    store.record_in_memory(
+        HistoryEntry {
+            video_id: "vid12345678".into(),
+            title: " =cmd|'/C calc'!A0".into(),
+            artist: "\n=1+1".into(),
+            album: Some("ok\n+2+2".into()),
+            duration: 120.0,
+            played_at_unix: 1,
+            url: "file:///C:/Windows/win.ini".into(),
+        },
+        10,
+    );
+    let csv = store.export_csv();
+    assert!(csv.contains("' =cmd|'/C calc'!A0"), "leading-space formula unguarded: {csv}");
+    assert!(csv.contains("'\n'=1+1") || csv.contains("\"\'\n\'=1+1\""), "newline formula unguarded: {csv}");
+    assert!(csv.contains("ok\n'+2+2"), "embedded newline formula unguarded: {csv}");
+    let m3u = store.export_m3u();
+    assert!(!m3u.contains("file://"), "M3U leaked file:// URL: {m3u}");
+    assert!(m3u.contains("https://music.youtube.com/watch?v=vid12345678"));
+}
+
+#[tokio::test]
+async fn bug_008_009_006_updater_scrobbler_and_reconcile_shutdown() {
+    // BUG-008: reject downgrade before network
+    let dead_proxy_http = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+    let old_info = UpdateInfo {
+        version: "0.1.0".into(),
+        tag: "v0.1.0".into(),
+        download_url:
+            "https://github.com/YaPrivetik/RipePear/releases/download/v0.1.0/ripepear.exe".into(),
+        html_url: "https://github.com/YaPrivetik/RipePear/releases/tag/v0.1.0".into(),
+        expected_sha256: Some("0".repeat(64)),
+        expected_sig_url: Some(
+            "https://github.com/YaPrivetik/RipePear/releases/download/v0.1.0/ripepear.exe.sig"
+                .into(),
+        ),
+    };
+    let err = download_and_stage_update_verified(&dead_proxy_http, &old_info)
+        .await
+        .unwrap_err();
+    assert!(err.to_ascii_lowercase().contains("downgrade"), "unexpected err: {err}");
+
+    // BUG-008: tag mismatch rejected before network
+    let mismatch_info = UpdateInfo {
+        version: "9.9.9".into(),
+        tag: "v9.9.9".into(),
+        download_url:
+            "https://github.com/YaPrivetik/RipePear/releases/download/v0.9.9/ripepear.exe".into(),
+        html_url: "https://github.com/YaPrivetik/RipePear/releases/tag/v9.9.9".into(),
+        expected_sha256: Some("0".repeat(64)),
+        expected_sig_url: Some(
+            "https://github.com/YaPrivetik/RipePear/releases/download/v9.9.9/ripepear.exe.sig"
+                .into(),
+        ),
+    };
+    let err2 = download_and_stage_update_verified(&dead_proxy_http, &mismatch_info)
+        .await
+        .unwrap_err();
+    assert!(err2.to_ascii_lowercase().contains("tag"), "unexpected err: {err2}");
+
+    // BUG-009: scrobbler refuses 307 redirect and rejects truncated JSON
+    let redir_hits = Arc::new(AtomicUsize::new(0));
+    let target_app = Router::new().route(
+        "/trap",
+        axum::routing::post({
+            let redir_hits = Arc::clone(&redir_hits);
+            move || {
+                let redir_hits = Arc::clone(&redir_hits);
+                async move {
+                    redir_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({}))
+                }
+            }
+        }),
+    );
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_srv = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
+    });
+    let redir_url = format!("http://{target_addr}/trap");
+    let mock_app = Router::new()
+        .route(
+            "/trunc",
+            axum::routing::post(|| async { (StatusCode::OK, "{\"error\":") }),
+        )
+        .route(
+            "/redir",
+            axum::routing::post(move || {
+                let redir_url = redir_url.clone();
+                async move {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, redir_url)],
+                        "",
+                    )
+                }
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let scrob = ScrobblerClient::new(reqwest::Client::new());
+    let song = SongInfo {
+        title: "Test".into(),
+        artist: "Artist".into(),
+        video_id: "dQw4w9WgXcQ".into(),
+        song_duration: 180.0,
+        media_type: MediaType::Audio,
+        ..Default::default()
+    };
+    let mut cfg = ScrobblerConfig { enabled: true, ..Default::default() };
+    cfg.scrobblers.lastfm.enabled = true;
+    cfg.scrobblers.lastfm.api_key = "k".into();
+    cfg.scrobblers.lastfm.secret = "s".into();
+    cfg.scrobblers.lastfm.session_key = Some("sk".into());
+    cfg.scrobblers.lastfm.api_root = format!("http://{mock_addr}/trunc");
+    let (ok_trunc, _) = scrob.send_scrobble(&song, &cfg).await.unwrap();
+    assert!(!ok_trunc, "truncated JSON must not report success");
+
+    cfg.scrobblers.lastfm.api_root = format!("http://{mock_addr}/redir");
+    let (ok_redir, _) = scrob.send_scrobble(&song, &cfg).await.unwrap();
+    assert!(!ok_redir, "307 redirect must fail");
+    assert_eq!(redir_hits.load(Ordering::SeqCst), 0, "redirect target was hit");
+    mock_srv.abort();
+    target_srv.abort();
+
+    // BUG-006: reconcile_api_server racing shutdown() leaves no orphan listening port
+    for _ in 0..10 {
+        let tmp = TempDir::new().unwrap();
+        let store = ConfigStore::load_from_dir(tmp.path());
+        store.update(|c| {
+            c.set_plugin_config(
+                "api-server",
+                &ApiServerConfig {
+                    enabled: true,
+                    hostname: "127.0.0.1".into(),
+                    port: 0,
+                    ..Default::default()
+                },
+            );
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (notify_tx, mut notify_rx) = mpsc::channel(16);
+        let mgr = ripepear::plugins::PluginRuntimeManager::new(
+            store,
+            SharedPlayerState::new(),
+            cmd_tx,
+            notify_tx,
+            true,
+            false,
+        );
+        let m1 = Arc::clone(&mgr);
+        let r = tokio::spawn(async move { m1.reconcile_api_server().await });
+        mgr.shutdown().await;
+        let _ = r.await;
+        while let Ok(notif) = notify_rx.try_recv() {
+            if let ripepear::plugins::BackendNotification::ApiServerStatus {
+                bound_addr: Some(addr),
+                ..
+            } = notif
+            {
+                assert!(
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err(),
+                    "orphan listening API port left open after shutdown: {addr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bug_011_ws_validate_remote_command_bounds() {
+    assert!(api_server::validate_remote_command(&PlayerControlCommand::SeekTo(120.0)).is_ok());
+    assert!(api_server::validate_remote_command(&PlayerControlCommand::SeekTo(999_999.0)).is_err());
+    assert!(api_server::validate_remote_command(&PlayerControlCommand::SeekTo(f64::NAN)).is_err());
+    assert!(api_server::validate_remote_command(&PlayerControlCommand::SetVolume(101)).is_err());
+    assert!(api_server::validate_remote_command(&PlayerControlCommand::Search("a".repeat(257))).is_err());
+    assert!(api_server::validate_remote_command(&PlayerControlCommand::Search("я".repeat(200))).is_ok());
 }
