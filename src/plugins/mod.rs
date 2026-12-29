@@ -273,9 +273,9 @@ impl PluginRuntimeManager {
                 warn!("History writer task did not exit within shutdown timeout; aborting");
                 abort_handle.abort();
             }
-        } else {
-            self.flush_history_if_dirty().await;
         }
+        // Unconditionally flush in case loop_task recorded an entry after writer_task checked history_dirty.
+        self.flush_history_if_dirty().await;
         {
             let mut api_guard = self.api_task.lock().await;
             if let Some(stop_tx) = self.api_stop_tx.lock().await.take() {

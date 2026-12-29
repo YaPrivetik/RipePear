@@ -569,9 +569,7 @@ impl AppConfig {
 pub fn normalize_ytm_url(raw: &str) -> String {
     let trimmed = raw.trim();
     const SCHEME: &str = "youtubemusic://";
-    if trimmed.len() >= SCHEME.len()
-        && trimmed[..SCHEME.len()].eq_ignore_ascii_case(SCHEME)
-    {
+    if trimmed.get(..SCHEME.len()).is_some_and(|s| s.eq_ignore_ascii_case(SCHEME)) {
         let path = trimmed[SCHEME.len()..].trim_start_matches('/');
         if path.is_empty() {
             return DEFAULT_YTM_URL.to_string();
@@ -808,6 +806,13 @@ impl ConfigStore {
             let _ = store.save();
         }
         store
+    }
+
+    pub fn clear_preserved_dpapi_blob(&self, field_key: &str) {
+        self.preserved_dpapi_blobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(field_key);
     }
 
     pub fn has_preserved_dpapi_blob(&self, field_key: &str) -> bool {

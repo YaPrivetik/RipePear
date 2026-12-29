@@ -1065,7 +1065,9 @@ pub fn run(args: CliArgs) -> i32 {
             true
         } else {
             if is_safe_external_url(&nav_url) {
-                let _ = open::that(&nav_url);
+                std::thread::spawn(move || {
+                    let _ = open::that(&nav_url);
+                });
             }
             false
         }
@@ -1080,7 +1082,9 @@ pub fn run(args: CliArgs) -> i32 {
             NewWindowResponse::Allow
         } else {
             if is_safe_external_url(&nav_url) {
-                let _ = open::that(&nav_url);
+                std::thread::spawn(move || {
+                    let _ = open::that(&nav_url);
+                });
             }
             NewWindowResponse::Deny
         }
@@ -1701,15 +1705,16 @@ pub fn run(args: CliArgs) -> i32 {
                             } else {
                                 diet.suspend_state = WebViewSuspendState::Active;
                             }
-                        } else if succeeded && generation == diet.suspend_generation {
+                        } else if succeeded {
+                            // Even if another suspend call is in flight or state returned to Active,
+                            // never drop a succeeded=true completion or WebView2 stays frozen.
                             diet.suspend_state = WebViewSuspendState::Suspended;
-                            if !diet.is_window_hidden || diet.is_playing {
+                            if !diet.is_window_hidden
+                                || diet.is_playing
+                                || generation != diet.suspend_generation
+                            {
                                 resume_webview_if_suspended(&webview, &mut diet);
                             }
-                        } else if succeeded && matches!(diet.suspend_state, WebViewSuspendState::Active) {
-                            // A previous suspend finished late after state returned to Active; resume it cleanly.
-                            diet.suspend_state = WebViewSuspendState::Suspended;
-                            resume_webview_if_suspended(&webview, &mut diet);
                         }
                     }
 
@@ -2070,6 +2075,18 @@ fn handle_frontend_message(
             }
             let Some(safe_patch) = sanitize_plugin_config_patch(&plugin_id, &patch, config_store) else {
                 warn!("Rejected unsafe UpdatePluginConfig patch for plugin_id: {}", plugin_id);
+                sync_frontend_config(webview, config_store, diet, proxy);
+                let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
+                let msg = if lang == Language::Ru {
+                    "Изменение отклонено политикой безопасности"
+                } else {
+                    "Setting change rejected by security policy"
+                };
+                let msg_js = serde_json::json!(msg);
+                let js = format!(
+                    "if (window.__PEAR_CONTROL__ && window.__PEAR_CONTROL__.showToast) window.__PEAR_CONTROL__.showToast({msg_js}, 2800);"
+                );
+                let _ = eval_script_resuming(webview, &js, diet, proxy);
                 return;
             };
             config_store.update(|c| c.merge_plugin_patch(&plugin_id, &safe_patch));
@@ -2222,6 +2239,13 @@ fn handle_frontend_message(
                 Err(axum::http::StatusCode::TOO_MANY_REQUESTS) => {
                     serde_json::json!(crate::i18n::tr(lang, "toast.api_client_limit"))
                 }
+                Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) => {
+                    serde_json::json!(if lang == Language::Ru {
+                        "Не удалось расшифровать секрет API (DPAPI)"
+                    } else {
+                        "API secret could not be decrypted (DPAPI)"
+                    })
+                }
                 Err(e) => serde_json::json!(format!("API token error: {e}")),
             };
             sync_frontend_config(webview, config_store, diet, proxy);
@@ -2251,10 +2275,18 @@ fn handle_frontend_message(
         FrontendMessage::CopyMcpToken => {
             let lang = config_store.read_with(|c| Language::from_opt(c.options.language.as_deref()));
             let secret = crate::plugins::mcp_server::ensure_mcp_secret(config_store);
-            let token = crate::plugins::mcp_server::issue_mcp_token(&secret);
-            let msg_js = match copy_to_clipboard(window, &token) {
-                Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.mcp_token_copied")),
-                Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
+            let msg_js = if secret.trim().is_empty() {
+                serde_json::json!(if lang == Language::Ru {
+                    "Не удалось расшифровать секрет MCP (DPAPI)"
+                } else {
+                    "MCP secret could not be decrypted (DPAPI)"
+                })
+            } else {
+                let token = crate::plugins::mcp_server::issue_mcp_token(&secret);
+                match copy_to_clipboard(window, &token) {
+                    Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.mcp_token_copied")),
+                    Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
+                }
             };
             sync_frontend_config(webview, config_store, diet, proxy);
             let js = format!(
@@ -2269,23 +2301,31 @@ fn handle_frontend_message(
                 config_store.plugin_config("mcp-server");
             let needs_auth = mcp_cfg.auth_required
                 || !crate::plugins::mcp_server::is_loopback_host(&mcp_cfg.hostname);
-            let tok_opt = if needs_auth {
-                Some(crate::plugins::mcp_server::issue_mcp_token(&secret))
+            let msg_js = if needs_auth && secret.trim().is_empty() {
+                serde_json::json!(if lang == Language::Ru {
+                    "Не удалось расшифровать секрет MCP (DPAPI)"
+                } else {
+                    "MCP secret could not be decrypted (DPAPI)"
+                })
             } else {
-                None
-            };
-            let exe_str = std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let snippet = crate::plugins::mcp_server::build_client_config_snippet(
-                &mcp_cfg,
-                tok_opt.as_deref(),
-                exe_str.as_deref(),
-            );
-            let pretty = serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".into());
-            let msg_js = match copy_to_clipboard(window, &pretty) {
-                Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.mcp_config_copied")),
-                Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
+                let tok_opt = if needs_auth {
+                    Some(crate::plugins::mcp_server::issue_mcp_token(&secret))
+                } else {
+                    None
+                };
+                let exe_str = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let snippet = crate::plugins::mcp_server::build_client_config_snippet(
+                    &mcp_cfg,
+                    tok_opt.as_deref(),
+                    exe_str.as_deref(),
+                );
+                let pretty = serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| "{}".into());
+                match copy_to_clipboard(window, &pretty) {
+                    Ok(()) => serde_json::json!(crate::i18n::tr(lang, "toast.mcp_config_copied")),
+                    Err(e) => serde_json::json!(format!("{}: {e}", crate::i18n::tr(lang, "toast.clipboard_failed"))),
+                }
             };
             sync_frontend_config(webview, config_store, diet, proxy);
             let js = format!(
@@ -2516,7 +2556,8 @@ fn sanitize_plugin_config_patch(
                     config_store.plugin_config("scrobbler");
                 if let Some(lfm) = scrobblers.get_mut("lastfm").and_then(|v| v.as_object_mut()) {
                     let mut root_changed = false;
-                    if let Some(new_root) = lfm.get("apiRoot").and_then(|v| v.as_str()) {
+                    if let Some(root_val) = lfm.get("apiRoot") {
+                        let new_root = root_val.as_str()?;
                         if !crate::security::is_allowed_external_api_url(
                             new_root,
                             crate::plugins::scrobbler::ALLOWED_LASTFM_HOSTS,
@@ -2526,6 +2567,13 @@ fn sanitize_plugin_config_patch(
                         if new_root.trim() != prev_cfg.scrobblers.lastfm.api_root.trim() {
                             // Never send previously stored credentials to a different host.
                             root_changed = true;
+                            for k in [
+                                "plugins.scrobbler.scrobblers.lastfm.secret",
+                                "plugins.scrobbler.scrobblers.lastfm.sessionKey",
+                                "plugins.scrobbler.scrobblers.lastfm.token",
+                            ] {
+                                config_store.clear_preserved_dpapi_blob(k);
+                            }
                             lfm.insert("apiKey".to_string(), serde_json::Value::String(String::new()));
                             lfm.insert("secret".to_string(), serde_json::Value::String(String::new()));
                             lfm.insert("sessionKey".to_string(), serde_json::Value::String(String::new()));
@@ -2542,7 +2590,8 @@ fn sanitize_plugin_config_patch(
                 }
                 if let Some(lb) = scrobblers.get_mut("listenbrainz").and_then(|v| v.as_object_mut()) {
                     let mut root_changed = false;
-                    if let Some(new_root) = lb.get("apiRoot").and_then(|v| v.as_str()) {
+                    if let Some(root_val) = lb.get("apiRoot") {
+                        let new_root = root_val.as_str()?;
                         if !crate::security::is_allowed_external_api_url(
                             new_root,
                             crate::plugins::scrobbler::ALLOWED_LISTENBRAINZ_HOSTS,
@@ -2551,6 +2600,9 @@ fn sanitize_plugin_config_patch(
                         }
                         if new_root.trim() != prev_cfg.scrobblers.listenbrainz.api_root.trim() {
                             root_changed = true;
+                            config_store.clear_preserved_dpapi_blob(
+                                "plugins.scrobbler.scrobblers.listenbrainz.token",
+                            );
                             lb.insert("token".to_string(), serde_json::Value::String(String::new()));
                         }
                     }
@@ -2686,11 +2738,7 @@ fn apply_runtime_options(
             } else if !cfg.options.tray {
                 *tray = None;
                 if diet.is_window_hidden {
-                    diet.is_window_hidden = false;
-                    diet.suspend_generation = diet.suspend_generation.wrapping_add(1);
-                    resume_webview_if_suspended(webview, diet);
-                    window.set_visible(true);
-                    window.set_focus();
+                    set_window_and_webview_visible(window, webview, true, diet, proxy);
                     config_store.update(|c| c.options.app_visible = true);
                 }
             }
@@ -2849,7 +2897,9 @@ fn handle_menu_action(
             );
         }
         MenuAction::About => {
-            let _ = open::that(crate::plugins::discord::GITHUB_URL);
+            std::thread::spawn(|| {
+                let _ = open::that(crate::plugins::discord::GITHUB_URL);
+            });
         }
         MenuAction::Quit => {}
     }

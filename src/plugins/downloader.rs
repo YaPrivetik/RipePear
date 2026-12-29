@@ -360,7 +360,13 @@ where
             Err("yt-dlp finished without creating expected output file".to_string())
         }
     } else {
-        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        #[cfg(windows)]
+        drop(_job_guard);
+        let stderr_bytes = tokio::time::timeout(Duration::from_secs(3), stderr_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         warn!("yt-dlp failed: {}", stderr);
         Err(format!("yt-dlp exited with {}: {}", status, stderr))

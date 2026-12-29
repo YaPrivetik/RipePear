@@ -279,7 +279,12 @@ async fn guard_host_and_origin(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let cfg: McpServerConfig = state.config_store.plugin_config("mcp-server");
-    if is_loopback_host(&cfg.hostname) {
+    let effective_host = if cfg.hostname.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.hostname.as_str()
+    };
+    if is_loopback_host(effective_host) {
         let mut hosts = req.headers().get_all(axum::http::header::HOST).iter();
         let Some(host_hdr) = hosts.next() else {
             return Err(StatusCode::FORBIDDEN);

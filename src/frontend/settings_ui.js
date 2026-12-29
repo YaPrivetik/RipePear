@@ -520,15 +520,15 @@
       grid.appendChild(portField);
 
       const authField = el("div", "pear-field");
-      authField.appendChild(el("span", "", L("Авторизация", "Auth Strategy")));
+      authField.appendChild(el("span", "", L("Авторизация (config.json)", "Auth Strategy (config.json)")));
       const sel = el("select", "pear-select");
+      sel.disabled = true;
       for (const opt of ["AUTH_AT_FIRST", "NONE"]) {
         const o = el("option", "", opt);
         o.value = opt;
         if ((pCfg.authStrategy || "AUTH_AT_FIRST") === opt) o.selected = true;
         sel.appendChild(o);
       }
-      sel.addEventListener("change", () => patchFn({ authStrategy: sel.value }));
       authField.appendChild(sel);
       grid.appendChild(authField);
       box.appendChild(grid);
@@ -677,16 +677,14 @@
       grid.appendChild(portField);
       box.appendChild(grid);
 
-      box.appendChild(
-        createLabeledToggle(
-          L("Требовать Bearer-токен (всегда включено вне localhost)", "Require Bearer Token (auto-enforced beyond localhost)"),
-          Boolean(pCfg.authRequired),
-          (v) => {
-            patchFn({ authRequired: v });
-            updatePreview(hostIn.value, portIn.value, v);
-          }
-        )
+      const authRow = createLabeledToggle(
+        L("Требовать Bearer-токен (изменяется в config.json)", "Require Bearer Token (edit in config.json)"),
+        Boolean(pCfg.authRequired),
+        () => {}
       );
+      const authToggleBtn = authRow.querySelector("button");
+      if (authToggleBtn) authToggleBtn.disabled = true;
+      box.appendChild(authRow);
 
       const actionsRow = el("div", "pear-inline-row");
       const copyCfgBtn = el("button", "pear-btn pear-btn--primary", L("Копировать JSON-конфиг MCP", "Copy MCP Config JSON"));
@@ -1549,6 +1547,12 @@
       input.addEventListener("change", () => patchFn({ proxy: input.value.trim() }));
       field.appendChild(input);
       box.appendChild(field);
+      if (pCfg.hasProxyAuth) {
+        box.appendChild(el("div", "pear-card-desc", L(
+          "Учётные данные прокси сохранены (введите полный URL с user:pass@ чтобы заменить).",
+          "Proxy credentials are saved (enter a full user:pass@ URL to replace)."
+        )));
+      }
       box.appendChild(el("div", "pear-card-desc", L(
         "Изменения прокси применяются после перезапуска RipePear.",
         "Proxy changes take effect after restarting RipePear."
@@ -1912,7 +1916,14 @@
     renderOptionGroup(body, L("Сеть и система", "Network & System"), [
       makeBoolCard("autoUpdates", L("Проверять обновления автоматически", "Check for updates automatically"), L("Проверять новые релизы на GitHub при старте", "Check GitHub Releases for new versions on startup")),
       makeBoolCard("startAtLogin", L("Запуск при входе в систему", "Start at login"), L("Автозапуск RipePear вместе с Windows", "Launch RipePear automatically on Windows startup")),
-      makeTextCard("proxy", L("HTTP / SOCKS5 прокси", "HTTP / SOCKS5 Proxy"), L("Применяется при следующем запуске приложения", "Proxy URL applied on next startup"), "http://127.0.0.1:8080"),
+      makeTextCard(
+        "proxy",
+        L("HTTP / SOCKS5 прокси", "HTTP / SOCKS5 Proxy"),
+        ((state.bootstrap?.config?.plugins?.["auth-proxy-adapter"]?.hasGlobalProxyAuth)
+          ? L("Учётные данные сохранены · применяется при следующем запуске", "Saved credentials · applied on next startup")
+          : L("Применяется при следующем запуске приложения", "Proxy URL applied on next startup")),
+        "http://127.0.0.1:8080"
+      ),
       makeBoolCard("disableHardwareAcceleration", L("Отключить аппаратное ускорение", "Disable hardware acceleration"), L("Отключает GPU-рендеринг WebView2 (нужен перезапуск)", "Disable GPU rendering in WebView2 (takes effect on restart)")),
     ]);
   }

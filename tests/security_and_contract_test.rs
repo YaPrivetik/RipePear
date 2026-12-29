@@ -1106,3 +1106,84 @@ async fn pass2_remediation_regressions_hyp004_hyp005_hyp006_brk001_crit022() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     srv.abort();
 }
+
+#[tokio::test]
+async fn pass3_regressions_utf8_normalize_empty_dpapi_and_empty_host() {
+    // Pass 3 Major: normalize_ytm_url must never panic on multi-byte UTF-8 straddling byte 15
+    let cyr = "https://пример-сайта.рф/трек";
+    let norm = ripepear::config::normalize_ytm_url(cyr);
+    assert_eq!(norm, cyr);
+    assert_eq!(
+        ripepear::config::normalize_ytm_url("YouTubeMusic://watch?v=abc"),
+        "https://music.youtube.com/watch?v=abc"
+    );
+
+    // Pass 3 Major: register_client_and_issue_token must fail closed with 503 when DPAPI blob unreadable
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("config.json"),
+        json!({
+            "plugins": {
+                "api-server": { "enabled": true, "secret": "dpapi:deadbeef00112233", "authorizedClients": [] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = ConfigStore::load_from_dir(tmp.path());
+    let err = api_server::register_client_and_issue_token(&store, "client-a").unwrap_err();
+    assert_eq!(err, StatusCode::SERVICE_UNAVAILABLE);
+    let api_cfg: ApiServerConfig = store.plugin_config("api-server");
+    assert!(api_cfg.authorized_clients.is_empty());
+
+    // Pass 3 Minor: empty hostname binds loopback and must still enforce Host header check
+    let tmp2 = TempDir::new().unwrap();
+    let store2 = ConfigStore::load_from_dir(tmp2.path());
+    store2.update(|c| {
+        c.set_plugin_config(
+            "api-server",
+            &ApiServerConfig {
+                enabled: true,
+                hostname: String::new(),
+                port: 0,
+                auth_strategy: AuthStrategy::None,
+                ..Default::default()
+            },
+        );
+    });
+    let (tx, _rx) = mpsc::channel(8);
+    let state = ApiState {
+        player: SharedPlayerState::new(),
+        config_store: store2,
+        cmd_tx: tx,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = api_server::serve_with_listener_options(listener, state, false).await;
+    });
+    let bad_host = reqwest::Client::new()
+        .get(format!("http://{addr}/api/v1/health"))
+        .header("Host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+    srv.abort();
+
+    // Pass 3 Minor: WS AddToQueue validation
+    assert!(
+        api_server::validate_remote_command(&PlayerControlCommand::AddToQueue {
+            video_id: "bad!".into(),
+            insert_next: false,
+        })
+        .is_err()
+    );
+    assert!(
+        api_server::validate_remote_command(&PlayerControlCommand::AddToQueue {
+            video_id: "dQw4w9WgXcQ".into(),
+            insert_next: false,
+        })
+        .is_ok()
+    );
+}

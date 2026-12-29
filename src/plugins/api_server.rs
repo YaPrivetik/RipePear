@@ -87,6 +87,9 @@ pub fn register_client_and_issue_token(
         return Err(StatusCode::BAD_REQUEST);
     }
     let secret = ensure_secret(store);
+    if secret.trim().is_empty() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     store.update_if(|cfg| {
         let mut api_cfg: ApiServerConfig = cfg.plugin_config("api-server");
         let mut dirty = false;
@@ -121,7 +124,12 @@ async fn guard_host_and_origin(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let cfg: ApiServerConfig = state.config_store.plugin_config("api-server");
-    if crate::security::is_loopback_host(&cfg.hostname) {
+    let effective_host = if cfg.hostname.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.hostname.as_str()
+    };
+    if crate::security::is_loopback_host(effective_host) {
         let mut hosts = req.headers().get_all(axum::http::header::HOST).iter();
         let Some(host_hdr) = hosts.next() else {
             return Err(StatusCode::FORBIDDEN);
@@ -158,6 +166,11 @@ pub fn validate_remote_command(cmd: &PlayerControlCommand) -> Result<(), &'stati
             if !crate::security::is_valid_playlist_id(pid) =>
         {
             Err("invalid playlistId")
+        }
+        PlayerControlCommand::AddToQueue { video_id, .. }
+            if !crate::security::is_valid_video_id(video_id) =>
+        {
+            Err("invalid videoId")
         }
         _ => Ok(()),
     }
