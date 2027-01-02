@@ -969,9 +969,14 @@
       const markSeekDrag = (dragging) => {
         seek.dataset.dragging = dragging ? "1" : "";
       };
-      seek.addEventListener("pointerdown", () => markSeekDrag(true));
-      seek.addEventListener("pointerup", () => markSeekDrag(false));
-      seek.addEventListener("pointercancel", () => markSeekDrag(false));
+      const endSeekDrag = () => markSeekDrag(false);
+      seek.addEventListener("pointerdown", (e) => {
+        markSeekDrag(true);
+        try { seek.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+      seek.addEventListener("pointerup", endSeekDrag);
+      seek.addEventListener("pointercancel", endSeekDrag);
+      seek.addEventListener("lostpointercapture", endSeekDrag);
       seek.addEventListener("input", () => {
         const curV = document.querySelector("video");
         if (curV && Number.isFinite(curV.duration) && curV.duration > 0) {

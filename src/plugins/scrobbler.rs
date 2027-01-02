@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -115,6 +115,58 @@ pub fn scrobble_threshold_seconds(song_duration: f64, percentage: u8) -> f64 {
     (song_duration * pct).min(240.0)
 }
 
+const MAX_SCROBBLE_ATTEMPTS: u8 = 5;
+
+fn scrobble_retry_delay(attempts: u8) -> Duration {
+    let shift = u32::from(attempts.min(4));
+    Duration::from_secs((2u64 << shift).min(30))
+}
+
+fn nonempty_secret(value: &Option<String>) -> bool {
+    value.as_ref().is_some_and(|s| !s.trim().is_empty())
+}
+
+pub fn lastfm_ready(cfg: &ScrobblerConfig) -> bool {
+    cfg.scrobblers.lastfm.enabled && nonempty_secret(&cfg.scrobblers.lastfm.session_key)
+}
+
+pub fn listenbrainz_ready(cfg: &ScrobblerConfig) -> bool {
+    cfg.scrobblers.listenbrainz.enabled && nonempty_secret(&cfg.scrobblers.listenbrainz.token)
+}
+
+pub fn has_scrobble_target(cfg: &ScrobblerConfig) -> bool {
+    lastfm_ready(cfg) || listenbrainz_ready(cfg)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScrobbleSendReport {
+    pub lastfm: Option<(bool, String)>,
+    pub listenbrainz: Option<(bool, String)>,
+}
+
+impl ScrobbleSendReport {
+    pub fn attempted(&self) -> bool {
+        self.lastfm.is_some() || self.listenbrainz.is_some()
+    }
+
+    pub fn all_ok(&self) -> bool {
+        self.attempted()
+            && self.lastfm.as_ref().is_none_or(|(ok, _)| *ok)
+            && self.listenbrainz.as_ref().is_none_or(|(ok, _)| *ok)
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((_, msg)) = &self.lastfm {
+            parts.push(msg.as_str());
+        }
+        if let Some((_, msg)) = &self.listenbrainz {
+            parts.push(msg.as_str());
+        }
+        parts.join(" | ")
+    }
+}
+
 /// Tracks scrobble progress so each track is scrobbled at most once per play.
 #[derive(Debug, Default)]
 pub struct ScrobbleTracker {
@@ -123,6 +175,12 @@ pub struct ScrobbleTracker {
     scrobbled: bool,
     now_playing_in_flight: bool,
     scrobble_in_flight: bool,
+    lastfm_scrobbled: bool,
+    listenbrainz_scrobbled: bool,
+    now_playing_attempts: u8,
+    scrobble_attempts: u8,
+    now_playing_retry_at: Option<Instant>,
+    scrobble_retry_at: Option<Instant>,
     play_gen: u64,
     accumulated_play_secs: f64,
     last_position: Option<f64>,
@@ -151,12 +209,34 @@ impl ScrobbleTracker {
         self.scrobbled = false;
         self.now_playing_in_flight = false;
         self.scrobble_in_flight = false;
+        self.lastfm_scrobbled = false;
+        self.listenbrainz_scrobbled = false;
+        self.now_playing_attempts = 0;
+        self.scrobble_attempts = 0;
+        self.now_playing_retry_at = None;
+        self.scrobble_retry_at = None;
         self.accumulated_play_secs = 0.0;
         self.last_position = None;
     }
 
+    fn retry_ready(at: Option<Instant>) -> bool {
+        at.is_none_or(|deadline| Instant::now() >= deadline)
+    }
+
+    pub fn lastfm_scrobble_done(&self) -> bool {
+        self.lastfm_scrobbled
+    }
+
+    pub fn listenbrainz_scrobble_done(&self) -> bool {
+        self.listenbrainz_scrobbled
+    }
+
     pub fn mark_now_playing_needed(&mut self) -> bool {
-        if self.now_playing_sent || self.now_playing_in_flight {
+        if self.now_playing_sent
+            || self.now_playing_in_flight
+            || self.now_playing_attempts >= MAX_SCROBBLE_ATTEMPTS
+            || !Self::retry_ready(self.now_playing_retry_at)
+        {
             false
         } else {
             self.now_playing_in_flight = true;
@@ -171,17 +251,54 @@ impl ScrobbleTracker {
         self.now_playing_in_flight = false;
         if ok {
             self.now_playing_sent = true;
+            self.now_playing_retry_at = None;
+            return;
         }
+        self.now_playing_attempts = self.now_playing_attempts.saturating_add(1);
+        if self.now_playing_attempts >= MAX_SCROBBLE_ATTEMPTS {
+            self.now_playing_sent = true;
+            self.now_playing_retry_at = None;
+            return;
+        }
+        self.now_playing_retry_at =
+            Some(Instant::now() + scrobble_retry_delay(self.now_playing_attempts));
     }
 
     pub fn confirm_scrobble(&mut self, generation: u64, ok: bool) {
+        self.confirm_scrobble_report(generation, Some(ok), None);
+    }
+
+    pub fn confirm_scrobble_report(
+        &mut self,
+        generation: u64,
+        lastfm_ok: Option<bool>,
+        listenbrainz_ok: Option<bool>,
+    ) {
         if generation != self.play_gen {
             return;
         }
         self.scrobble_in_flight = false;
-        if ok {
-            self.scrobbled = true;
+        if lastfm_ok == Some(true) {
+            self.lastfm_scrobbled = true;
         }
+        if listenbrainz_ok == Some(true) {
+            self.listenbrainz_scrobbled = true;
+        }
+        let lastfm_done = lastfm_ok.is_none() || self.lastfm_scrobbled;
+        let listenbrainz_done = listenbrainz_ok.is_none() || self.listenbrainz_scrobbled;
+        if (lastfm_ok.is_none() && listenbrainz_ok.is_none()) || (lastfm_done && listenbrainz_done)
+        {
+            self.scrobbled = true;
+            self.scrobble_retry_at = None;
+            return;
+        }
+        self.scrobble_attempts = self.scrobble_attempts.saturating_add(1);
+        if self.scrobble_attempts >= MAX_SCROBBLE_ATTEMPTS {
+            self.scrobbled = true;
+            self.scrobble_retry_at = None;
+            return;
+        }
+        self.scrobble_retry_at = Some(Instant::now() + scrobble_retry_delay(self.scrobble_attempts));
     }
 
     /// Advances play accumulation; returns true once when scrobble threshold is reached.
@@ -190,7 +307,7 @@ impl ScrobbleTracker {
             return false;
         }
         if let Some(prev) = self.last_position
-            && (self.scrobbled || self.scrobble_in_flight)
+            && (self.scrobbled || self.scrobble_in_flight || self.accumulated_play_secs > 0.0)
             && prev > 30.0
             && position < 3.0
         {
@@ -198,7 +315,12 @@ impl ScrobbleTracker {
             self.reset_play_cycle();
         }
 
-        if self.scrobbled || self.scrobble_in_flight || !should_scrobble_media(song, cfg) {
+        if self.scrobbled
+            || self.scrobble_in_flight
+            || self.scrobble_attempts >= MAX_SCROBBLE_ATTEMPTS
+            || !Self::retry_ready(self.scrobble_retry_at)
+            || !should_scrobble_media(song, cfg)
+        {
             self.last_position = Some(position);
             return false;
         }
@@ -217,6 +339,12 @@ impl ScrobbleTracker {
         } else {
             false
         }
+    }
+
+    #[cfg(test)]
+    fn clear_retry_backoff(&mut self) {
+        self.now_playing_retry_at = None;
+        self.scrobble_retry_at = None;
     }
 }
 
@@ -291,9 +419,8 @@ impl ScrobblerClient {
         }
         let mut attempted = false;
         let mut any_ok = false;
-        if cfg.scrobblers.lastfm.enabled
+        if lastfm_ready(cfg)
             && let Some(sk) = &cfg.scrobblers.lastfm.session_key
-            && !sk.trim().is_empty()
         {
             attempted = true;
             let (ok, _) = self
@@ -301,9 +428,8 @@ impl ScrobblerClient {
                 .await;
             any_ok |= ok;
         }
-        if cfg.scrobblers.listenbrainz.enabled
+        if listenbrainz_ready(cfg)
             && let Some(token) = &cfg.scrobblers.listenbrainz.token
-            && !token.trim().is_empty()
         {
             attempted = true;
             let (ok, _) = self
@@ -321,49 +447,55 @@ impl ScrobblerClient {
     }
 
     pub async fn send_scrobble(&self, song: &SongInfo, cfg: &ScrobblerConfig) -> Option<(bool, String)> {
+        let report = self.send_scrobble_report(song, cfg, false, false).await;
+        if !report.attempted() {
+            None
+        } else {
+            Some((report.all_ok(), report.summary()))
+        }
+    }
+
+    pub async fn send_scrobble_report(
+        &self,
+        song: &SongInfo,
+        cfg: &ScrobblerConfig,
+        skip_lastfm: bool,
+        skip_listenbrainz: bool,
+    ) -> ScrobbleSendReport {
+        let mut report = ScrobbleSendReport::default();
         if !should_scrobble_media(song, cfg) {
-            return None;
+            return report;
         }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let mut results: Vec<(bool, String)> = Vec::new();
-        if cfg.scrobblers.lastfm.enabled
+        if !skip_lastfm
+            && lastfm_ready(cfg)
             && let Some(sk) = &cfg.scrobblers.lastfm.session_key
-            && !sk.trim().is_empty()
         {
-            let res = self
-                .lastfm_call("track.scrobble", song, &cfg.scrobblers.lastfm, sk, Some(ts))
-                .await;
-            results.push(res);
+            report.lastfm = Some(
+                self.lastfm_call("track.scrobble", song, &cfg.scrobblers.lastfm, sk, Some(ts))
+                    .await,
+            );
         }
-        if cfg.scrobblers.listenbrainz.enabled
+        if !skip_listenbrainz
+            && listenbrainz_ready(cfg)
             && let Some(token) = &cfg.scrobblers.listenbrainz.token
-            && !token.trim().is_empty()
         {
-            let res = self
-                .listenbrainz_submit(
+            report.listenbrainz = Some(
+                self.listenbrainz_submit(
                     "single",
                     song,
                     &cfg.scrobblers.listenbrainz.api_root,
                     token,
                     Some(ts),
                 )
-                .await;
-            results.push(res);
+                .await,
+            );
         }
-        if results.is_empty() {
-            return None;
-        }
-        let all_ok = results.iter().all(|(ok, _)| *ok);
-        let summary = results
-            .into_iter()
-            .map(|(_, msg)| msg)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        Some((all_ok, summary))
+        report
     }
 
     pub fn lastfm_auth_url(api_key: &str, token: &str) -> String {
@@ -669,6 +801,8 @@ mod tests {
         assert!(!tracker.mark_now_playing_needed());
         let play_gen = tracker.play_generation();
         tracker.confirm_now_playing(play_gen, false);
+        assert!(!tracker.mark_now_playing_needed());
+        tracker.clear_retry_backoff();
         assert!(tracker.mark_now_playing_needed());
         tracker.confirm_now_playing(play_gen, true);
         assert!(!tracker.mark_now_playing_needed());
@@ -726,6 +860,72 @@ mod tests {
         tracker.confirm_now_playing(stale, true);
         tracker.confirm_scrobble(stale, true);
         assert!(tracker.mark_now_playing_needed());
+    }
+
+    #[test]
+    fn failed_scrobble_does_not_immediately_retrigger() {
+        let cfg = ScrobblerConfig {
+            enabled: true,
+            scrobble_percentage: 50,
+            ..Default::default()
+        };
+        let song = SongInfo {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            video_id: "v_fail".into(),
+            song_duration: 100.0,
+            media_type: MediaType::Audio,
+            ..Default::default()
+        };
+        let mut tracker = ScrobbleTracker::default();
+        tracker.on_track_changed("v_fail");
+        let mut triggered = 0;
+        for t in (0..=60).step_by(2) {
+            if tracker.on_position(t as f64, &song, &cfg) {
+                triggered += 1;
+                let play_gen = tracker.play_generation();
+                tracker.confirm_scrobble(play_gen, false);
+            }
+        }
+        assert_eq!(triggered, 1);
+        tracker.clear_retry_backoff();
+        assert!(tracker.on_position(62.0, &song, &cfg));
+    }
+
+    #[test]
+    fn partial_provider_success_does_not_resend_completed_service() {
+        let mut tracker = ScrobbleTracker::default();
+        tracker.on_track_changed("v_partial");
+        let play_gen = tracker.play_generation();
+        tracker.confirm_scrobble_report(play_gen, Some(true), Some(false));
+        assert!(tracker.lastfm_scrobble_done());
+        assert!(!tracker.listenbrainz_scrobble_done());
+        tracker.clear_retry_backoff();
+        tracker.confirm_scrobble_report(play_gen, None, Some(true));
+        assert!(tracker.listenbrainz_scrobble_done());
+        let cfg = ScrobblerConfig {
+            enabled: true,
+            scrobble_percentage: 50,
+            ..Default::default()
+        };
+        let song = SongInfo {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            video_id: "v_partial".into(),
+            song_duration: 100.0,
+            media_type: MediaType::Audio,
+            ..Default::default()
+        };
+        assert!(!tracker.on_position(80.0, &song, &cfg));
+    }
+
+    #[test]
+    fn unconfigured_scrobbler_has_no_target() {
+        let cfg = ScrobblerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(!has_scrobble_target(&cfg));
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub enum InstanceAcquisition {
     Primary(SingleInstanceGuard),
     SecondaryForwarded,
     SecondaryForwardFailed,
+    AlreadyRunning,
     Failed,
 }
 
@@ -91,11 +92,35 @@ fn generate_instance_token() -> String {
     crate::security::generate_random_hex(16)
 }
 
-fn write_port_file_atomic(port_file: &Path, port: u16, pid: u32, token: &str) {
-    let content = format!("{port}\n{pid}\n{token}");
+fn write_port_file_atomic(port_file: &Path, port: u16, pid: u32, token: &str, role: &str) {
+    let content = format!("{port}\n{pid}\n{token}\n{role}");
     if let Err(e) = crate::security::write_bytes_atomic(port_file, content.as_bytes(), "instance") {
         warn!("Failed to write single-instance port file {:?}: {}", port_file, e);
     }
+}
+
+fn instance_role(port_file: &Path) -> Option<String> {
+    let raw = fs::read_to_string(port_file).ok()?;
+    raw.lines().nth(3).map(|s| s.trim().to_ascii_lowercase())
+}
+
+fn instance_is_api_only(port_file: &Path) -> bool {
+    instance_role(port_file).as_deref() == Some("api-only")
+}
+
+fn existing_instance_blocks_without_forward(port_file: &Path, gui_launch: bool) -> Option<InstanceAcquisition> {
+    if instance_is_api_only(port_file) {
+        return Some(InstanceAcquisition::AlreadyRunning);
+    }
+    if !gui_launch {
+        return Some(InstanceAcquisition::AlreadyRunning);
+    }
+    None
+}
+
+/// Acquires the profile mutex for a headless `--api-only` process without waking a GUI.
+pub fn acquire_api_only(config_dir: &Path) -> InstanceAcquisition {
+    acquire_instance(config_dir, None, None::<fn(Option<String>)>, "api-only", false)
 }
 
 /// Acquires single-instance lock for `config_dir` or forwards `forward_url` to the running instance.
@@ -103,6 +128,19 @@ pub fn acquire_or_forward<F>(
     config_dir: &Path,
     forward_url: Option<&str>,
     on_incoming: F,
+) -> InstanceAcquisition
+where
+    F: Fn(Option<String>) + Send + 'static,
+{
+    acquire_instance(config_dir, forward_url, Some(on_incoming), "gui", true)
+}
+
+fn acquire_instance<F>(
+    config_dir: &Path,
+    forward_url: Option<&str>,
+    on_incoming: Option<F>,
+    role: &str,
+    gui_launch: bool,
 ) -> InstanceAcquisition
 where
     F: Fn(Option<String>) + Send + 'static,
@@ -127,6 +165,10 @@ where
                     unsafe {
                         let _ = windows::Win32::Foundation::CloseHandle(h);
                     }
+                    if let Some(blocked) = existing_instance_blocks_without_forward(&port_file, gui_launch)
+                    {
+                        return blocked;
+                    }
                     if try_forward_to_existing(&port_file, forward_url) {
                         return InstanceAcquisition::SecondaryForwarded;
                     }
@@ -136,6 +178,10 @@ where
                 Some(h)
             }
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                if let Some(blocked) = existing_instance_blocks_without_forward(&port_file, gui_launch)
+                {
+                    return blocked;
+                }
                 if try_forward_to_existing(&port_file, forward_url) {
                     return InstanceAcquisition::SecondaryForwarded;
                 }
@@ -150,8 +196,16 @@ where
     };
 
     #[cfg(not(windows))]
-    if port_file.exists() && try_forward_to_existing(&port_file, forward_url) {
-        return InstanceAcquisition::SecondaryForwarded;
+    if port_file.exists() {
+        if let Some(blocked) = existing_instance_blocks_without_forward(&port_file, gui_launch) {
+            return blocked;
+        }
+        if gui_launch && try_forward_to_existing(&port_file, forward_url) {
+            return InstanceAcquisition::SecondaryForwarded;
+        }
+        if !gui_launch {
+            return InstanceAcquisition::AlreadyRunning;
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -162,11 +216,12 @@ where
         && let Ok(addr) = listener.local_addr()
     {
         let token = generate_instance_token();
-        write_port_file_atomic(&port_file, addr.port(), std::process::id(), &token);
+        write_port_file_atomic(&port_file, addr.port(), std::process::id(), &token, role);
         listen_addr = Some(addr);
         let stop_flag = Arc::clone(&stop);
         let expected_token = token;
         let _ = listener.set_nonblocking(true);
+        let wake_handler = on_incoming;
         listener_thread = Some(std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -229,7 +284,9 @@ where
                         } else {
                             Some(payload.to_string())
                         };
-                        on_incoming(url_opt);
+                        if let Some(handler) = wake_handler.as_ref() {
+                            handler(url_opt);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(25));

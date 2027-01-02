@@ -159,21 +159,7 @@ impl AppConfig {
     {
         let mut base = serde_json::to_value(T::default()).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(existing) = self.plugins.get(plugin_id) {
-            let mut merged = base.clone();
-            merge_json(&mut merged, existing);
-            if serde_json::from_value::<T>(merged.clone()).is_ok() {
-                base = merged;
-            } else if let Some(obj) = existing.as_object() {
-                for (k, v) in obj {
-                    let mut trial = base.clone();
-                    if let Some(map) = trial.as_object_mut() {
-                        map.insert(k.clone(), v.clone());
-                    }
-                    if serde_json::from_value::<T>(trial.clone()).is_ok() {
-                        base = trial;
-                    }
-                }
-            }
+            salvage_plugin_config::<T>(&mut base, existing);
         }
         serde_json::from_value(base).unwrap_or_default()
     }
@@ -606,6 +592,80 @@ pub fn normalize_ytm_url(raw: &str) -> String {
         return format!("{DEFAULT_YTM_URL}/{path}");
     }
     trimmed.to_string()
+}
+
+fn json_get_path<'a>(root: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
+    let mut cur = root;
+    for key in path {
+        cur = cur.as_object()?.get(key)?;
+    }
+    Some(cur)
+}
+
+fn json_set_path(root: &mut serde_json::Value, path: &[String], value: serde_json::Value) {
+    if path.is_empty() {
+        *root = value;
+        return;
+    }
+    let mut cur = root;
+    for key in &path[..path.len() - 1] {
+        if !cur.is_object() {
+            *cur = serde_json::json!({});
+        }
+        let Some(map) = cur.as_object_mut() else {
+            return;
+        };
+        cur = map
+            .entry(key.clone())
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    if !cur.is_object() {
+        *cur = serde_json::json!({});
+    }
+    if let Some(map) = cur.as_object_mut() {
+        map.insert(path[path.len() - 1].clone(), value);
+    }
+}
+
+fn salvage_plugin_config<T: DeserializeOwned>(root: &mut serde_json::Value, patch: &serde_json::Value) {
+    salvage_plugin_config_at::<T>(root, &mut Vec::new(), patch);
+}
+
+fn salvage_plugin_config_at<T: DeserializeOwned>(
+    root: &mut serde_json::Value,
+    path: &mut Vec<String>,
+    patch: &serde_json::Value,
+) {
+    if let Some(obj) = patch.as_object() {
+        let mut trial = root.clone();
+        if path.is_empty() {
+            merge_json(&mut trial, patch);
+        } else if let Some(existing) = json_get_path(&trial, path).cloned() {
+            let mut merged = existing;
+            merge_json(&mut merged, patch);
+            json_set_path(&mut trial, path, merged);
+        } else {
+            json_set_path(&mut trial, path, patch.clone());
+        }
+        if serde_json::from_value::<T>(trial.clone()).is_ok() {
+            *root = trial;
+            return;
+        }
+        for (k, v) in obj {
+            if v.is_null() {
+                continue;
+            }
+            path.push(k.clone());
+            salvage_plugin_config_at::<T>(root, path, v);
+            path.pop();
+        }
+        return;
+    }
+    let mut trial = root.clone();
+    json_set_path(&mut trial, path, patch.clone());
+    if serde_json::from_value::<T>(trial.clone()).is_ok() {
+        *root = trial;
+    }
 }
 
 pub fn merge_json(target: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -1190,6 +1250,28 @@ mod tests {
         let api: crate::plugins::api_server::ApiServerConfig = cfg.plugin_config("api-server");
         assert!(api.enabled);
         assert!(cfg.is_plugin_enabled("api-server"));
+    }
+
+    #[test]
+    fn plugin_config_salvages_nested_scrobbler_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.plugins.insert(
+            "scrobbler".to_string(),
+            serde_json::json!({
+                "enabled": true,
+                "scrobblers": {
+                    "lastfm": { "enabled": "yes" },
+                    "listenbrainz": { "enabled": true, "token": "lb-token" }
+                }
+            }),
+        );
+        let scrob: crate::plugins::scrobbler::ScrobblerConfig = cfg.plugin_config("scrobbler");
+        assert!(scrob.enabled);
+        assert!(scrob.scrobblers.listenbrainz.enabled);
+        assert_eq!(
+            scrob.scrobblers.listenbrainz.token.as_deref(),
+            Some("lb-token")
+        );
     }
 
     #[test]

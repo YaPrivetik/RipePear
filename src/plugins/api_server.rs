@@ -916,6 +916,18 @@ async fn handle_ws(
                 break;
             }
             _ = ping_interval.tick() => {
+                if check_auth(&auth_headers, &state).is_err() {
+                    let err = serde_json::json!({ "type": "ERROR", "status": 401, "message": "unauthorized" });
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        socket.send(Message::Text(err.to_string().into())),
+                    ).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        socket.send(Message::Close(None)),
+                    ).await;
+                    break;
+                }
                 if !matches!(
                     tokio::time::timeout(
                         std::time::Duration::from_secs(5),
@@ -929,6 +941,18 @@ async fn handle_ws(
             recv = rx.recv() => {
                 match recv {
                     Ok(evt) => {
+                        if check_auth(&auth_headers, &state).is_err() {
+                            let err = serde_json::json!({ "type": "ERROR", "status": 401, "message": "unauthorized" });
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                socket.send(Message::Text(err.to_string().into())),
+                            ).await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                socket.send(Message::Close(None)),
+                            ).await;
+                            break;
+                        }
                         if let Ok(text) = serde_json::to_string(&evt) {
                             let send_res = tokio::time::timeout(
                                 std::time::Duration::from_secs(5),

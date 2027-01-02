@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -42,42 +42,63 @@ pub fn is_valid_video_id(id: &str) -> bool {
     crate::security::is_valid_video_id(id)
 }
 
-fn resolve_yt_dlp_binary() -> Result<PathBuf, String> {
-    let names: &[&str] = if cfg!(windows) {
+fn yt_dlp_names() -> &'static [&'static str] {
+    if cfg!(windows) {
         &["yt-dlp.exe", "yt-dlp"]
     } else {
         &["yt-dlp"]
-    };
-    let cwd = std::env::current_dir().ok();
+    }
+}
+
+fn find_yt_dlp_in_dir(dir: &Path) -> Option<PathBuf> {
+    for name in yt_dlp_names() {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_yt_dlp_binary() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(found) = find_yt_dlp_in_dir(dir)
+    {
+        return Ok(found);
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
             }
-            if cwd.as_ref().is_some_and(|c| c == &dir) {
-                continue;
-            }
-            for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
+            if let Some(found) = find_yt_dlp_in_dir(&dir) {
+                return Ok(found);
             }
         }
     }
     Err("yt-dlp not found on PATH. Install yt-dlp and ffmpeg (e.g. winget install yt-dlp.yt-dlp Gyan.FFmpeg).".to_string())
 }
 
+#[cfg(windows)]
+fn taskkill_exe() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("taskkill.exe")
+}
+
 async fn kill_download_tree(child: &mut tokio::process::Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
-        let mut killer = tokio::process::Command::new("taskkill");
+        let mut killer = tokio::process::Command::new(taskkill_exe());
         killer
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(0x0800_0000)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let _ = killer.status().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), killer.status()).await;
     }
     let _ = child.kill().await;
 }
@@ -358,6 +379,8 @@ where
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
                 kill_download_tree(&mut child).await;
+                #[cfg(windows)]
+                drop(_job_guard);
                 stderr_task.abort();
                 let _ = child.wait().await;
                 return Err("yt-dlp timed out after 10 minutes".to_string());
@@ -366,6 +389,8 @@ where
                 match res {
                     Ok(()) if *cancel_rx.borrow() => {
                         kill_download_tree(&mut child).await;
+                        #[cfg(windows)]
+                        drop(_job_guard);
                         stderr_task.abort();
                         let _ = child.wait().await;
                         return Err("Download cancelled".to_string());

@@ -172,21 +172,13 @@ pub fn build_set_activity_payload(
     activity.insert("assets".to_string(), serde_json::Value::Object(assets));
 
     let mut buttons = Vec::new();
-    if cfg.play_on_youtube_music {
-        let fallback = format!("https://music.youtube.com/watch?v={}", song.video_id);
-        let target_url = song
-            .url
-            .as_deref()
-            .filter(|u| is_safe_discord_ytm_url(u))
-            .map(str::to_string)
-            .unwrap_or(fallback);
-        if crate::security::is_valid_video_id(&song.video_id) || is_safe_discord_ytm_url(&target_url)
-        {
-            buttons.push(serde_json::json!({
-                "label": "Play on YouTube Music",
-                "url": target_url,
-            }));
-        }
+    if cfg.play_on_youtube_music
+        && let Some(target_url) = discord_ytm_button_url(song)
+    {
+        buttons.push(serde_json::json!({
+            "label": "Play on YouTube Music",
+            "url": target_url,
+        }));
     }
     if !cfg.hide_github_button {
         buttons.push(serde_json::json!({
@@ -217,6 +209,31 @@ fn is_safe_discord_ytm_url(raw: &str) -> bool {
             && u.host_str()
                 .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
     })
+}
+
+fn discord_url_video_id(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "v")
+        .map(|(_, v)| v.into_owned())
+        .filter(|id| crate::security::is_valid_video_id(id))
+}
+
+fn discord_ytm_button_url(song: &SongInfo) -> Option<String> {
+    if let Some(url) = song.url.as_deref()
+        && is_safe_discord_ytm_url(url)
+        && discord_url_video_id(url).is_some()
+    {
+        return Some(url.to_string());
+    }
+    if crate::security::is_valid_video_id(&song.video_id) {
+        return Some(format!(
+            "https://music.youtube.com/watch?v={}",
+            song.video_id
+        ));
+    }
+    None
 }
 
 fn truncate_discord_field(input: &str, max_chars: usize) -> String {
@@ -570,6 +587,14 @@ mod tests {
         let blocked = build_set_activity_payload(Some(&evil), true, 42.0, &cfg, 8);
         let btn = &blocked["args"]["activity"]["buttons"][0]["url"];
         assert_eq!(btn, "https://music.youtube.com/watch?v=fJ9rUzIMcZQ");
+
+        let mut invalid = song.clone();
+        invalid.video_id = "bad&x=1".into();
+        invalid.url = Some("https://evil.example/".into());
+        let no_button = build_set_activity_payload(Some(&invalid), true, 42.0, &cfg, 9);
+        let buttons = no_button["args"]["activity"]["buttons"].as_array().unwrap();
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0]["label"], "View App On GitHub");
     }
 
     #[test]

@@ -697,6 +697,9 @@ fn frontend_backend_security_and_schema_contracts() {
     assert!(bridge.contains("getVideoId()"));
     assert!(plugins.contains("scaledDev"));
     assert!(plugins_extra.contains("dataset.dragging"));
+    assert!(plugins.contains("setPointerCapture"));
+    assert!(plugins_extra.contains("setPointerCapture"));
+    assert!(bridge.contains("__PEAR_LAST_CURVED_VOL__"));
 
     // 6. Verify PluginRuntimeManager channel smoke compile link
     let _unused: Option<PlayerControlCommand> = None;
@@ -1332,6 +1335,36 @@ async fn plugin_pass_regressions_backend_contracts() {
         "auto mode must keep searching for synced lyrics even when plain text is allowed, got {lyr_res_plain_ok:?}"
     );
     lyr_srv.abort();
+
+    let app_plain = Router::new()
+        .route("/api/get", get(|| async { Json(json!({ "plainLyrics": "LRCLIB plain wins" })) }))
+        .route("/api/search/get/web", get(|| async { Json(json!({ "result": { "songs": [] } })) }))
+        .route("/v1/Artist/Track", get(|| async { Json(json!({ "lyrics": "OVH should not overwrite" })) }));
+    let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr = plain_listener.local_addr().unwrap();
+    let plain_srv = tokio::spawn(async move { let _ = axum::serve(plain_listener, app_plain).await; });
+    let plain_base = format!("http://{plain_addr}");
+    let plain_client = LyricsClient::with_provider_bases(reqwest::Client::new(), plain_base.clone(), plain_base.clone());
+    let plain_kept = plain_client
+        .fetch_lyrics(
+            "auto_plain_keep",
+            "Track",
+            "Artist",
+            None,
+            180.0,
+            &SyncedLyricsConfig {
+                enabled: true,
+                source: "auto".into(),
+                show_lyrics_even_if_inexact: true,
+                api_url: plain_base.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_kept.source.as_deref(), Some("LRCLIB"));
+    assert_eq!(plain_kept.plain_lyrics.as_deref(), Some("LRCLIB plain wins"));
+    plain_srv.abort();
 
     // 9. API server WS closes cleanly on shutdown_rx without waiting for abort
     let api_dir = TempDir::new().unwrap();

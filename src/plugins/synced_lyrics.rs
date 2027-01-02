@@ -258,6 +258,16 @@ fn has_acceptable_lyrics(res: &LyricsResult, allow_plain: bool) -> bool {
                 .is_some_and(|s| !s.trim().is_empty()))
 }
 
+fn empty_lyrics_result(video_id: &str) -> LyricsResult {
+    LyricsResult {
+        video_id: video_id.to_string(),
+        synced: false,
+        lines: Vec::new(),
+        plain_lyrics: None,
+        source: None,
+    }
+}
+
 impl LyricsClient {
     pub fn new(http: reqwest::Client) -> Self {
         Self::with_provider_bases(http, DEFAULT_NETEASE_API, DEFAULT_LYRICS_OVH_API)
@@ -273,6 +283,37 @@ impl LyricsClient {
             cache: Arc::new(RwLock::new(HashMap::new())),
             netease_base: netease_base.into().trim_end_matches('/').to_string(),
             lyrics_ovh_base: lyrics_ovh_base.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    async fn finish_auto_plain(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        cfg: &SyncedLyricsConfig,
+        plain_fallback: Option<LyricsResult>,
+        last_err: Option<String>,
+    ) -> Result<LyricsResult, String> {
+        if let Some(plain) = plain_fallback {
+            return Ok(plain);
+        }
+        if !cfg.show_lyrics_even_if_inexact {
+            return match last_err {
+                Some(e) => Err(e),
+                None => Ok(empty_lyrics_result(video_id)),
+            };
+        }
+        match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
+            Ok(res) if has_lyrics(&res) => Ok(res),
+            Ok(_) => Ok(empty_lyrics_result(video_id)),
+            Err(e) => {
+                warn!("Lyrics.ovh fallback failed: {}", e);
+                match last_err {
+                    Some(prev) => Err(prev),
+                    None => Ok(empty_lyrics_result(video_id)),
+                }
+            }
         }
     }
 
@@ -321,17 +362,16 @@ impl LyricsClient {
             "lyrics_ovh" => self.fetch_from_lyrics_ovh(video_id, title, artist).await?,
             _ => {
                 // Auto mode prefers synced lyrics: LRCLIB -> NetEase -> Lyrics.ovh.
-                // Plain text is kept only as a last resort when later sources miss.
+                // Keep the first acceptable plain result and skip Lyrics.ovh when one exists.
                 let mut plain_fallback: Option<LyricsResult> = None;
+                let mut last_err: Option<String> = None;
                 match self
                     .fetch_from_lrclib(video_id, title, artist, album, duration, cfg)
                     .await
                 {
                     Ok(res) if has_synced_lyrics(&res) => res,
                     Ok(res) => {
-                        if cfg.show_lyrics_even_if_inexact
-                            && has_acceptable_lyrics(&res, true)
-                        {
+                        if cfg.show_lyrics_even_if_inexact && has_acceptable_lyrics(&res, true) {
                             plain_fallback = Some(res);
                         }
                         match self.fetch_from_netease(video_id, title, artist).await {
@@ -343,114 +383,32 @@ impl LyricsClient {
                                 {
                                     plain_fallback = Some(res);
                                 }
-                                if cfg.show_lyrics_even_if_inexact {
-                                    match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
-                                        Ok(res) if has_lyrics(&res) => res,
-                                        Ok(_) => plain_fallback.unwrap_or(LyricsResult {
-                                            video_id: video_id.to_string(),
-                                            synced: false,
-                                            lines: Vec::new(),
-                                            plain_lyrics: None,
-                                            source: None,
-                                        }),
-                                        Err(e) => {
-                                            warn!("Lyrics.ovh fallback failed: {}", e);
-                                            plain_fallback.unwrap_or(LyricsResult {
-                                                video_id: video_id.to_string(),
-                                                synced: false,
-                                                lines: Vec::new(),
-                                                plain_lyrics: None,
-                                                source: None,
-                                            })
-                                        }
-                                    }
-                                } else {
-                                    plain_fallback.unwrap_or(LyricsResult {
-                                        video_id: video_id.to_string(),
-                                        synced: false,
-                                        lines: Vec::new(),
-                                        plain_lyrics: None,
-                                        source: None,
-                                    })
-                                }
+                                self.finish_auto_plain(video_id, title, artist, cfg, plain_fallback, last_err)
+                                    .await?
                             }
                             Err(e) => {
-                                if cfg.show_lyrics_even_if_inexact {
-                                    match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
-                                        Ok(res) if has_lyrics(&res) => res,
-                                        Ok(_) => plain_fallback.unwrap_or(LyricsResult {
-                                            video_id: video_id.to_string(),
-                                            synced: false,
-                                            lines: Vec::new(),
-                                            plain_lyrics: None,
-                                            source: None,
-                                        }),
-                                        Err(_) => {
-                                            if let Some(plain) = plain_fallback {
-                                                plain
-                                            } else {
-                                                return Err(e);
-                                            }
-                                        }
-                                    }
-                                } else if let Some(plain) = plain_fallback {
-                                    plain
-                                } else {
-                                    return Err(e);
-                                }
+                                last_err = Some(e);
+                                self.finish_auto_plain(video_id, title, artist, cfg, plain_fallback, last_err)
+                                    .await?
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        last_err = Some(e);
                         match self.fetch_from_netease(video_id, title, artist).await {
                             Ok(res) if has_synced_lyrics(&res) => res,
                             Ok(res) => {
-                                if cfg.show_lyrics_even_if_inexact
-                                    && has_acceptable_lyrics(&res, true)
+                                if cfg.show_lyrics_even_if_inexact && has_acceptable_lyrics(&res, true)
                                 {
                                     plain_fallback = Some(res);
                                 }
-                                if cfg.show_lyrics_even_if_inexact {
-                                    match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
-                                        Ok(res) if has_lyrics(&res) => res,
-                                        Ok(_) => plain_fallback.unwrap_or(LyricsResult {
-                                            video_id: video_id.to_string(),
-                                            synced: false,
-                                            lines: Vec::new(),
-                                            plain_lyrics: None,
-                                            source: None,
-                                        }),
-                                        Err(e) => {
-                                            warn!("Lyrics.ovh fallback failed: {}", e);
-                                            plain_fallback.unwrap_or(LyricsResult {
-                                                video_id: video_id.to_string(),
-                                                synced: false,
-                                                lines: Vec::new(),
-                                                plain_lyrics: None,
-                                                source: None,
-                                            })
-                                        }
-                                    }
-                                } else {
-                                    plain_fallback.unwrap_or(LyricsResult {
-                                        video_id: video_id.to_string(),
-                                        synced: false,
-                                        lines: Vec::new(),
-                                        plain_lyrics: None,
-                                        source: None,
-                                    })
-                                }
+                                self.finish_auto_plain(video_id, title, artist, cfg, plain_fallback, last_err)
+                                    .await?
                             }
                             Err(e) => {
-                                if cfg.show_lyrics_even_if_inexact {
-                                    match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
-                                        Ok(res) if has_lyrics(&res) => res,
-                                        Ok(empty) => empty,
-                                        Err(_) => return Err(e),
-                                    }
-                                } else {
-                                    return Err(e);
-                                }
+                                last_err = Some(e);
+                                self.finish_auto_plain(video_id, title, artist, cfg, plain_fallback, last_err)
+                                    .await?
                             }
                         }
                     }

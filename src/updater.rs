@@ -64,7 +64,8 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 
 pub fn is_newer_version(latest_tag: &str, current_version: &str) -> bool {
     let latest_core = latest_tag.trim().trim_start_matches(['v', 'V']);
-    if latest_core.contains('-') {
+    let latest_no_build = latest_core.split('+').next().unwrap_or(latest_core);
+    if latest_no_build.contains('-') {
         return false;
     }
     match (parse_semver(latest_tag), parse_semver(current_version)) {
@@ -359,7 +360,9 @@ pub async fn download_and_stage_update_verified(
     }
     let tag_core = info.tag.trim().trim_start_matches(['v', 'V']);
     let ver_core = info.version.trim().trim_start_matches(['v', 'V']);
-    if tag_core.contains('-') || ver_core.contains('-') {
+    let tag_no_build = tag_core.split('+').next().unwrap_or(tag_core);
+    let ver_no_build = ver_core.split('+').next().unwrap_or(ver_core);
+    if tag_no_build.contains('-') || ver_no_build.contains('-') {
         return Err("Refusing prerelease update payload".to_string());
     }
     if !is_allowed_release_download(&info.download_url) {
@@ -505,6 +508,7 @@ mod tests {
         assert!(!is_newer_version("v0.3.0", "0.3.0"));
         assert!(!is_newer_version("v0.2.9", "0.3.0"));
         assert!(!is_newer_version("0.3.1-rc.1", "0.3.0"));
+        assert!(is_newer_version("v0.6.1+win-x64", "0.6.0"));
     }
 
     #[test]

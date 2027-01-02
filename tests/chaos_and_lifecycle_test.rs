@@ -334,6 +334,7 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         InstanceAcquisition::Primary(g) => g,
         InstanceAcquisition::SecondaryForwarded
         | InstanceAcquisition::SecondaryForwardFailed
+        | InstanceAcquisition::AlreadyRunning
         | InstanceAcquisition::Failed => {
             panic!("expected primary acquisition")
         }
@@ -402,6 +403,32 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
     let guard2 = single_instance::acquire_or_forward(&si_dir, None, |_| {});
     assert!(matches!(guard2, InstanceAcquisition::Primary(_)));
     drop(guard2);
+
+    let api_dir = tmp.path().join("api-only-lock");
+    std::fs::create_dir_all(&api_dir).unwrap();
+    let api_guard = match single_instance::acquire_api_only(&api_dir) {
+        InstanceAcquisition::Primary(g) => g,
+        _ => panic!("expected api-only primary"),
+    };
+    let gui_blocked = single_instance::acquire_or_forward(&api_dir, None, |_| {});
+    assert!(
+        matches!(gui_blocked, InstanceAcquisition::AlreadyRunning),
+        "GUI launch must not steal or silently succeed against --api-only"
+    );
+    let api_blocked = single_instance::acquire_api_only(&api_dir);
+    assert!(matches!(api_blocked, InstanceAcquisition::AlreadyRunning));
+    drop(api_guard);
+
+    let gui_guard = match single_instance::acquire_or_forward(&api_dir, None, |_| {}) {
+        InstanceAcquisition::Primary(g) => g,
+        _ => panic!("expected GUI primary after api-only drop"),
+    };
+    let api_after_gui = single_instance::acquire_api_only(&api_dir);
+    assert!(
+        matches!(api_after_gui, InstanceAcquisition::AlreadyRunning),
+        "--api-only must refuse without forwarding FOCUS to a running GUI"
+    );
+    drop(gui_guard);
 
     // 2. Concurrent API spam + plugin toggles + oversized WS frame rejection
     let api_dir = tmp.path().join("api-chaos");

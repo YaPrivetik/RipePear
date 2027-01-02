@@ -126,7 +126,7 @@ impl CliArgs {
                         .next()
                         .ok_or_else(|| "--mcp-token requires a bearer token".to_string())?;
                     let raw = val.to_string_lossy();
-                    if raw.starts_with('-') {
+                    if raw.starts_with("--") || raw == "-h" || raw == "-v" {
                         return Err("--mcp-token requires a bearer token".to_string());
                     }
                     args.mcp_token = Some(raw.into_owned());
@@ -134,7 +134,7 @@ impl CliArgs {
                 "--url" => {
                     let val = it.next().ok_or_else(|| "--url requires a value".to_string())?;
                     let raw = val.to_string_lossy();
-                    if raw.starts_with('-') && !is_cli_startup_url(raw.as_ref()) {
+                    if raw.starts_with("--") {
                         return Err("--url requires a value".to_string());
                     }
                     args.url = Some(raw.into_owned());
@@ -143,11 +143,10 @@ impl CliArgs {
                     let val = it
                         .next()
                         .ok_or_else(|| "--config-dir requires a path".to_string())?;
-                    let raw = val.to_string_lossy();
-                    if raw.starts_with('-') {
+                    if val.to_string_lossy().starts_with("--") {
                         return Err("--config-dir requires a path".to_string());
                     }
-                    args.config_dir = Some(PathBuf::from(raw.as_ref()));
+                    args.config_dir = Some(PathBuf::from(val));
                 }
                 "--smoke-timeout" => {
                     let val = it
@@ -298,6 +297,9 @@ mod tests {
 
         let err = CliArgs::parse_from(["ripepear", "--url", "--help"]).unwrap_err();
         assert!(err.contains("--url requires a value"));
+        let dashed = CliArgs::parse_from(["ripepear", "--mcp-token", "-tok", "--config-dir", "-profile"]).unwrap();
+        assert_eq!(dashed.mcp_token.as_deref(), Some("-tok"));
+        assert_eq!(dashed.config_dir.unwrap(), PathBuf::from("-profile"));
         let err = CliArgs::parse_from(["ripepear", "library"]).unwrap_err();
         assert!(err.contains("unexpected argument"));
         let about = CliArgs::parse_from(["ripepear", "--smoke-test", "about:blank"]).unwrap();

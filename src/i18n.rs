@@ -19,9 +19,6 @@ impl Language {
             if lower.starts_with("en") {
                 return Self::En;
             }
-            if !lower.is_empty() {
-                return Self::En;
-            }
         }
         Self::detect_system()
     }
@@ -263,7 +260,8 @@ mod tests {
     fn language_selection_and_translation() {
         assert_eq!(Language::from_opt(Some("ru")), Language::Ru);
         assert_eq!(Language::from_opt(Some("en-US")), Language::En);
-        assert_eq!(Language::from_opt(Some("uk")), Language::En);
+        assert_eq!(Language::from_opt(Some("auto")), Language::detect_system());
+        assert_eq!(Language::from_opt(Some("uk")), Language::detect_system());
         assert_eq!(tr(Language::Ru, "tray.quit"), "Выход");
         assert_eq!(tr(Language::En, "tray.quit"), "Quit");
     }

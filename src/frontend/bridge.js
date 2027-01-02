@@ -6,7 +6,7 @@
   const playerMetadataCache = new Map();
   const initialBootstrap = typeof __PEAR_BOOTSTRAP__ !== "undefined"
     ? __PEAR_BOOTSTRAP__
-    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.6.0" });
+    : (window.__PEAR_BOOTSTRAP__ || { config: { options: {}, plugins: {} }, catalog: [], themes: [], i18n: {}, version: "0.6.1" });
   const coreCssText = typeof __PEAR_CORE_CSS__ !== "undefined"
     ? __PEAR_CORE_CSS__
     : (window.__PEAR_CORE_CSS__ || "");
@@ -951,24 +951,44 @@
       }
     });
     video.addEventListener("volumechange", () => {
-      if (window.__PEAR_INTERNAL_FADE__ || window.__PEAR_INTERNAL_VOLUME__) return;
+      if (window.__PEAR_INTERNAL_FADE__) return;
+      if (window.__PEAR_INTERNAL_VOLUME__) {
+        window.__PEAR_INTERNAL_VOLUME__ = false;
+        const linear = typeof window.__PEAR_LAST_LINEAR_VOL__ === "number"
+          ? window.__PEAR_LAST_LINEAR_VOL__
+          : (video.volume || 0);
+        const vol = Math.round(Math.max(0, Math.min(1, linear)) * 100);
+        postIpc({ type: "volumeUpdate", volume: { state: vol, isMuted: Boolean(video.muted) } });
+        if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onVolumeChanged === "function") {
+          window.__PEAR_PLUGINS__.onVolumeChanged(linear, Boolean(video.muted));
+        }
+        return;
+      }
       let raw = video.volume || 0;
       const plugins = window.__PEAR_PLUGINS__;
       const exponential = plugins && typeof plugins.applyVolumeCurve === "function"
         && typeof plugins.invertVolumeCurve === "function";
       if (exponential) {
-        const alreadyCurved = Math.abs(plugins.applyVolumeCurve(plugins.invertVolumeCurve(raw)) - raw) < 0.002;
-        if (!alreadyCurved) {
+        const lastCurved = window.__PEAR_LAST_CURVED_VOL__;
+        const alreadyOurs = typeof lastCurved === "number" && Math.abs(raw - lastCurved) < 0.002;
+        if (!alreadyOurs) {
           const curved = plugins.applyVolumeCurve(raw);
+          window.__PEAR_LAST_LINEAR_VOL__ = raw;
+          window.__PEAR_LAST_CURVED_VOL__ = curved;
           if (Math.abs(curved - raw) > 0.001) {
             window.__PEAR_INTERNAL_VOLUME__ = true;
             video.volume = curved;
-            window.__PEAR_INTERNAL_VOLUME__ = false;
             raw = curved;
           }
         }
       }
-      const linear = exponential ? plugins.invertVolumeCurve(raw) : raw;
+      const linear = exponential
+        ? (typeof window.__PEAR_LAST_LINEAR_VOL__ === "number"
+          && typeof window.__PEAR_LAST_CURVED_VOL__ === "number"
+          && Math.abs(raw - window.__PEAR_LAST_CURVED_VOL__) < 0.002
+            ? window.__PEAR_LAST_LINEAR_VOL__
+            : plugins.invertVolumeCurve(raw))
+        : raw;
       const vol = Math.round(Math.max(0, Math.min(1, linear)) * 100);
       postIpc({ type: "volumeUpdate", volume: { state: vol, isMuted: Boolean(video.muted) } });
       if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onVolumeChanged === "function") {
@@ -1031,14 +1051,19 @@
       const v = document.querySelector("video");
       if (!v) return;
       const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+      const linear = clamped / 100;
+      const curved = (window.__PEAR_PLUGINS__ && window.__PEAR_PLUGINS__.applyVolumeCurve)
+        ? window.__PEAR_PLUGINS__.applyVolumeCurve(linear)
+        : linear;
+      window.__PEAR_LAST_LINEAR_VOL__ = linear;
+      window.__PEAR_LAST_CURVED_VOL__ = curved;
       window.__PEAR_INTERNAL_VOLUME__ = true;
-      if (window.__PEAR_PLUGINS__ && window.__PEAR_PLUGINS__.applyVolumeCurve) {
-        v.volume = window.__PEAR_PLUGINS__.applyVolumeCurve(clamped / 100);
-      } else {
-        v.volume = clamped / 100;
-      }
-      window.__PEAR_INTERNAL_VOLUME__ = false;
+      v.volume = curved;
       v.muted = clamped === 0;
+      clearTimeout(window.__PEAR_INTERNAL_VOLUME_TIMER__);
+      window.__PEAR_INTERNAL_VOLUME_TIMER__ = setTimeout(() => {
+        window.__PEAR_INTERNAL_VOLUME__ = false;
+      }, 50);
       postIpc({ type: "volumeUpdate", volume: { state: clamped, isMuted: clamped === 0 } });
     },
     toggleMute() {

@@ -1,6 +1,28 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tracing::warn;
+
+fn normalize_autostart_config_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| {
+        if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        }
+    });
+    let raw = abs.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
 
 #[cfg(windows)]
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -84,13 +106,10 @@ pub fn set_start_at_login(enabled: bool, config_dir: Option<&Path>) {
                     cmd_w.push(b'"' as u16);
                     cmd_w.extend_from_slice(exe_slice);
                     cmd_w.push(b'"' as u16);
-                    if let Some(dir) = config_dir {
-                        let dir_os = dir.as_os_str();
-                        if !dir_os.is_empty() {
-                            cmd_w.extend(" --config-dir \"".encode_utf16());
-                            cmd_w.extend(dir_os.encode_wide());
-                            cmd_w.push(b'"' as u16);
-                        }
+                    if let Some(dir) = config_dir.and_then(normalize_autostart_config_dir) {
+                        cmd_w.extend(" --config-dir \"".encode_utf16());
+                        cmd_w.extend(dir.as_os_str().encode_wide());
+                        cmd_w.push(b'"' as u16);
                     }
                     cmd_w.push(0);
 

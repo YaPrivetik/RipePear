@@ -2,6 +2,20 @@
 
 All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented in this file.
 
+## [0.6.1] - 2027-01-02
+
+### Fixed
+- **Scrobbler retries**: capped Now Playing/scrobble retries with backoff, skipped unconfigured providers, and tracked Last.fm/ListenBrainz completion separately so a partial success cannot re-scrobble the service that already accepted the play.
+- **Exponential volume**: native slider changes now apply the curve from the last linear/curved pair, and `__PEAR_INTERNAL_VOLUME__` stays set until the async `volumechange` event.
+- **`--api-only` single-instance**: headless and GUI launches share the profile mutex without forwarding `FOCUS` across modes; a GUI start against `--api-only` exits instead of reporting success with no window.
+- **API WebSocket revoke**: revoked clients are closed on outbound broadcasts and pings, not only on inbound commands.
+- **Mini-player / PiP seek**: pointer capture plus a drag guard keep the slider from freezing or jumping mid-drag.
+- **Lyrics auto-mode**: LRCLIB/NetEase plain text is kept; Lyrics.ovh is used only when no earlier plain fallback exists.
+- **Discord / URLs / autostart / yt-dlp / config / CLI**: Discord buttons require a valid video id; IPv4-mapped IPv6 loopback/private hosts are blocked; public `http://` links can open again; autostart `--config-dir` is canonicalized and quoted safely; `yt-dlp` resolves next to the executable and from `PATH` without skipping the current directory; nested plugin config salvage keeps valid sibling fields; `--mcp-token` / `--config-dir` accept `-`-prefixed values in space form.
+
+### Verification
+- `cargo clippy --all-targets -- -D warnings` (default + `devtools`), 3-matrix `cargo test` (`86` lib + `5` api + `5` chaos + `3` mcp + `4` plugins + `14` security), `cargo build --release`, live QA `53/53`, Node VM volume curve `6/6`, and `--smoke-test --url about:blank` (`passed: true`, 51 plugins).
+
 ## [0.6.0] - 2026-12-30
 
 ### Security

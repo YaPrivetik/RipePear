@@ -108,6 +108,18 @@ const SUSPEND_DEBOUNCE_SECS: u64 = 7;
 const INITIAL_TRIM_DELAY_SECS: u64 = 3;
 const PERIODIC_TRIM_INTERVAL_SECS: u64 = 300;
 
+fn autostart_config_dir_arg(config_store: &ConfigStore) -> Option<&std::path::Path> {
+    let current = config_store.config_dir();
+    let default = ConfigStore::default_config_dir();
+    let current_norm = current.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let default_norm = default.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    if current_norm == default_norm {
+        None
+    } else {
+        Some(current)
+    }
+}
+
 const ALLOWED_IN_APP_HOSTS: &[&str] = &[
     "music.youtube.com",
     "accounts.google.com",
@@ -120,27 +132,40 @@ const ALLOWED_IN_APP_HOSTS: &[&str] = &[
     "youtube.com",
 ];
 
+fn ipv4_is_private_or_local(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+}
+
 fn is_private_or_loopback_host(host: &str) -> bool {
     let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") || lower == "::1" {
         return true;
     }
     if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        return ip.is_loopback()
-            || ip.is_unspecified()
-            || match ip {
-                std::net::IpAddr::V4(v4) => {
-                    v4.is_private() || v4.is_link_local() || v4.is_broadcast()
+        return match ip {
+            std::net::IpAddr::V4(v4) => ipv4_is_private_or_local(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    ipv4_is_private_or_local(v4)
+                } else {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_unique_local()
+                        || v6.is_unicast_link_local()
                 }
-                std::net::IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
-            };
+            }
+        };
     }
     false
 }
 
 pub fn is_safe_external_url(raw_url: &str) -> bool {
     Url::parse(raw_url).is_ok_and(|u| {
-        u.scheme() == "https"
+        matches!(u.scheme(), "http" | "https")
             && u.username().is_empty()
             && u.password().is_none()
             && u.host_str()
@@ -754,41 +779,56 @@ pub fn run(args: CliArgs) -> i32 {
 
     let wake_bridge = Arc::new(std::sync::Mutex::new(WakeBridge::default()));
     let mut instance_guard = if !args.smoke_test {
-        let wb = Arc::clone(&wake_bridge);
-        match single_instance::acquire_or_forward(
-            config_store.config_dir(),
-            args.url.as_deref(),
-            move |url| {
-                let mut guard = wb.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(p) = &guard.proxy {
-                    let _ = p.send_event(UserEvent::ExternalWake(url));
-                } else {
-                    guard.pending.push(url);
-                }
-            },
-        ) {
-            InstanceAcquisition::Primary(guard) => {
-                if !guard.is_listening() {
-                    error!("Single-instance wake listener failed to start");
-                    return 1;
-                }
-                Some(guard)
-            }
-            InstanceAcquisition::SecondaryForwarded => {
-                if args.api_only {
+        if args.api_only {
+            match single_instance::acquire_api_only(config_store.config_dir()) {
+                InstanceAcquisition::Primary(guard) => Some(guard),
+                InstanceAcquisition::AlreadyRunning
+                | InstanceAcquisition::SecondaryForwarded
+                | InstanceAcquisition::SecondaryForwardFailed => {
                     error!("RipePear is already running for this profile; --api-only refused");
                     return 1;
                 }
-                info!("Forwarded launch to existing RipePear instance");
-                return 0;
+                InstanceAcquisition::Failed => {
+                    error!("Failed to acquire single-instance lock");
+                    return 1;
+                }
             }
-            InstanceAcquisition::SecondaryForwardFailed => {
-                warn!("Existing RipePear instance is already running, but wake forwarding failed");
-                return 1;
-            }
-            InstanceAcquisition::Failed => {
-                error!("Failed to acquire single-instance lock");
-                return 1;
+        } else {
+            let wb = Arc::clone(&wake_bridge);
+            match single_instance::acquire_or_forward(
+                config_store.config_dir(),
+                args.url.as_deref(),
+                move |url| {
+                    let mut guard = wb.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(p) = &guard.proxy {
+                        let _ = p.send_event(UserEvent::ExternalWake(url));
+                    } else {
+                        guard.pending.push(url);
+                    }
+                },
+            ) {
+                InstanceAcquisition::Primary(guard) => {
+                    if !guard.is_listening() {
+                        warn!("Single-instance wake listener failed to start; continuing with the profile mutex");
+                    }
+                    Some(guard)
+                }
+                InstanceAcquisition::SecondaryForwarded => {
+                    info!("Forwarded launch to existing RipePear instance");
+                    return 0;
+                }
+                InstanceAcquisition::AlreadyRunning => {
+                    error!("A headless --api-only RipePear instance is already running for this profile");
+                    return 1;
+                }
+                InstanceAcquisition::SecondaryForwardFailed => {
+                    warn!("Existing RipePear instance is already running, but wake forwarding failed");
+                    return 1;
+                }
+                InstanceAcquisition::Failed => {
+                    error!("Failed to acquire single-instance lock");
+                    return 1;
+                }
             }
         }
     } else {
@@ -2809,7 +2849,10 @@ fn apply_runtime_options(
     match key {
         "alwaysOnTop" => window.set_always_on_top(cfg.options.always_on_top),
         "startAtLogin" => {
-            autostart::set_start_at_login(cfg.options.start_at_login, Some(config_store.config_dir()))
+            autostart::set_start_at_login(
+                cfg.options.start_at_login,
+                autostart_config_dir_arg(config_store),
+            )
         }
         "hideMenu" => menu_bar.set_visible(window, !cfg.options.hide_menu),
         "customWindowTitle" => {
@@ -3378,9 +3421,12 @@ mod tests {
         assert!(is_allowed_in_app_url("about:blank", true));
         assert!(!is_allowed_in_app_url("https://evil.example", true));
         assert!(is_safe_external_url("https://github.com/YaPrivetik/RipePear"));
-        assert!(!is_safe_external_url("http://github.com/YaPrivetik/RipePear"));
+        assert!(is_safe_external_url("http://github.com/YaPrivetik/RipePear"));
         assert!(!is_safe_external_url("https://127.0.0.1:26538/"));
         assert!(!is_safe_external_url("https://192.168.0.1/"));
+        assert!(!is_safe_external_url("https://[::ffff:127.0.0.1]/"));
+        assert!(!is_safe_external_url("https://[::ffff:192.168.0.1]/"));
+        assert!(!is_safe_external_url("http://[::ffff:169.254.169.254]/"));
         assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_safe_external_url("javascript:alert(1)"));
         assert!(is_allowed_in_app_url("blob:https://music.youtube.com/abc", false));

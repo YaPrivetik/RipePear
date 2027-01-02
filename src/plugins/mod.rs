@@ -1427,6 +1427,7 @@ impl PluginRuntimeManager {
                             }
 
                             if video_scrob_cfg.enabled
+                                && scrobbler::has_scrobble_target(&video_scrob_cfg)
                                 && scrobbler::should_scrobble_media(&song, &video_scrob_cfg)
                             {
                                 let play_gen = {
@@ -1462,6 +1463,7 @@ impl PluginRuntimeManager {
                             cached_song = Some((*song).clone());
                             let (playing, elapsed) = self.player.playback_status().await;
                             if scrob_cfg.enabled
+                                && scrobbler::has_scrobble_target(&scrob_cfg)
                                 && scrobbler::should_scrobble_media(&song, &scrob_cfg)
                             {
                                 let play_gen = {
@@ -1574,7 +1576,7 @@ impl PluginRuntimeManager {
                                     last_tuna_push = Some(tokio::time::Instant::now());
                                     let _ = tuna_tx.send(Some((song.clone(), playing, position, tuna_cfg_hot.clone())));
                                 }
-                                if scrob_cfg.enabled {
+                                if scrob_cfg.enabled && scrobbler::has_scrobble_target(&scrob_cfg) {
                                     let (scrobbled, scrobble_gen) = {
                                         let mut tracker = scrobble_tracker.lock().await;
                                         let fired = tracker.on_position(position, song, &scrob_cfg);
@@ -1601,17 +1603,40 @@ impl PluginRuntimeManager {
                                     if scrobbled {
                                         info!("Scrobbling '{}' by '{}'", song.title, song.artist);
                                         let play_gen = scrobble_gen;
+                                        let (skip_lastfm, skip_listenbrainz) = {
+                                            let tracker = scrobble_tracker.lock().await;
+                                            (
+                                                tracker.lastfm_scrobble_done(),
+                                                tracker.listenbrainz_scrobble_done(),
+                                            )
+                                        };
                                         let sc = Arc::clone(&scrobbler_client);
                                         let s = Box::new(song.clone());
                                         let sc_cfg = scrob_cfg.clone();
                                         let ntx = self.notify_tx.clone();
                                         let tracker = Arc::clone(&scrobble_tracker);
                                         tokio::spawn(async move {
-                                            let result = sc.send_scrobble(&s, &sc_cfg).await;
-                                            let ok = result.as_ref().is_some_and(|(ok, _)| *ok);
-                                            tracker.lock().await.confirm_scrobble(play_gen, ok);
-                                            if let Some((ok, message)) = result {
-                                                let _ = ntx.try_send(BackendNotification::ScrobbleStatus { ok, message });
+                                            let report = sc
+                                                .send_scrobble_report(
+                                                    &s,
+                                                    &sc_cfg,
+                                                    skip_lastfm,
+                                                    skip_listenbrainz,
+                                                )
+                                                .await;
+                                            let lastfm_ok = report.lastfm.as_ref().map(|(ok, _)| *ok);
+                                            let listenbrainz_ok =
+                                                report.listenbrainz.as_ref().map(|(ok, _)| *ok);
+                                            tracker.lock().await.confirm_scrobble_report(
+                                                play_gen,
+                                                lastfm_ok,
+                                                listenbrainz_ok,
+                                            );
+                                            if report.attempted() {
+                                                let _ = ntx.try_send(BackendNotification::ScrobbleStatus {
+                                                    ok: report.all_ok(),
+                                                    message: report.summary(),
+                                                });
                                             }
                                         });
                                     }
