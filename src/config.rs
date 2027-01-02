@@ -711,6 +711,12 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
+    pub fn project_dirs_config_dir() -> PathBuf {
+        ProjectDirs::from("com.github.yaprivetik", "RipePear", "RipePear")
+            .map(|d| d.config_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".ripepear"))
+    }
+
     pub fn default_config_dir() -> PathBuf {
         for var in ["RIPEPEAR_CONFIG_DIR", "PEAR_CONFIG_DIR"] {
             if let Some(env_os) = std::env::var_os(var) {
@@ -726,9 +732,7 @@ impl ConfigStore {
                 }
             }
         }
-        ProjectDirs::from("com.github.yaprivetik", "RipePear", "RipePear")
-            .map(|d| d.config_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".ripepear"))
+        Self::project_dirs_config_dir()
     }
 
     pub fn legacy_pear_config_dir() -> Option<PathBuf> {
@@ -1272,6 +1276,12 @@ mod tests {
             scrob.scrobblers.listenbrainz.token.as_deref(),
             Some("lb-token")
         );
+    }
+
+    #[test]
+    fn project_dirs_config_dir_is_independent_of_empty_check() {
+        let dirs = ConfigStore::project_dirs_config_dir();
+        assert!(!dirs.as_os_str().is_empty());
     }
 
     #[test]

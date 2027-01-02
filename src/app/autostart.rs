@@ -16,12 +16,22 @@ fn normalize_autostart_config_dir(dir: &Path) -> Option<PathBuf> {
         }
     });
     let raw = abs.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let stripped = strip_verbatim_windows_prefix(raw.as_ref());
     let trimmed = stripped.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return None;
     }
     Some(PathBuf::from(trimmed))
+}
+
+fn strip_verbatim_windows_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 #[cfg(windows)]
@@ -154,5 +164,26 @@ pub fn set_start_at_login(enabled: bool, config_dir: Option<&Path>) {
     {
         let _ = enabled;
         let _ = config_dir;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_unc_prefix_rewrites_to_unc_share() {
+        assert_eq!(
+            strip_verbatim_windows_prefix(r"\\?\UNC\server\share\RipePear"),
+            r"\\server\share\RipePear"
+        );
+        assert_eq!(
+            strip_verbatim_windows_prefix(r"\\?\C:\Users\me\RipePear"),
+            r"C:\Users\me\RipePear"
+        );
+        assert_eq!(
+            strip_verbatim_windows_prefix(r"C:\Users\me\RipePear"),
+            r"C:\Users\me\RipePear"
+        );
     }
 }

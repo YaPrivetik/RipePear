@@ -701,6 +701,9 @@ fn frontend_backend_security_and_schema_contracts() {
     assert!(plugins.contains("setPointerCapture"));
     assert!(plugins_extra.contains("setPointerCapture"));
     assert!(bridge.contains("__PEAR_LAST_CURVED_VOL__"));
+    assert!(bridge.contains("markInternalVolume"));
+    assert!(plugins.contains("markInternalVolumeWrite"));
+    assert!(plugins_extra.contains("restoreCurvedVolume"));
 
     // 6. Verify PluginRuntimeManager channel smoke compile link
     let _unused: Option<PlayerControlCommand> = None;

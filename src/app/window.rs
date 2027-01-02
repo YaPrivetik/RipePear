@@ -110,7 +110,9 @@ const PERIODIC_TRIM_INTERVAL_SECS: u64 = 300;
 
 fn autostart_config_dir_arg(config_store: &ConfigStore) -> Option<&std::path::Path> {
     let current = config_store.config_dir();
-    let default = ConfigStore::default_config_dir();
+    // Compare against the ProjectDirs profile, not `default_config_dir()`. The latter
+    // follows `RIPEPEAR_CONFIG_DIR` / `PEAR_CONFIG_DIR`, which are usually absent at login.
+    let default = ConfigStore::project_dirs_config_dir();
     let current_norm = current.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     let default_norm = default.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     if current_norm == default_norm {

@@ -6,9 +6,12 @@ All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented 
 
 ### Fixed
 - **Mini-player seek drag**: `renderMiniPlayerOverlay()` no longer treats an in-progress drag as a missing duration and snaps the slider back to `00:00`.
+- **Exponential volume writers**: precise-volume, sleep-timer restore, and crossfade now mark already-curved `video.volume` writes so `volumechange` does not apply the curve a second time.
+- **`--api-only` role race**: the profile lock publishes `gui` / `api-only` before the wake listener is ready, and a GUI launch waits for that role instead of forwarding `FOCUS` into a headless process.
+- **Autostart profile path**: Start at login bakes `--config-dir` for `RIPEPEAR_CONFIG_DIR` / `PEAR_CONFIG_DIR` profiles, and verbatim UNC config paths are rewritten to `\\server\share\...`.
 
 ### Verification
-- `cargo clippy --all-targets -- -D warnings` (default + `devtools`), 3-matrix `cargo test` (`86` lib + `5` api + `5` chaos + `3` mcp + `4` plugins + `14` security), `cargo build --release`, live QA `53/53`, Node VM volume/seek `7/7`, and `--smoke-test --url about:blank` (`passed: true`, 51 plugins).
+- `cargo clippy --all-targets -- -D warnings` (default + `devtools`), 3-matrix `cargo test` (`88` lib + `5` api + `5` chaos + `3` mcp + `4` plugins + `14` security), `cargo build --release`, live QA `53/53`, Node VM volume/seek `8/8`, and `--smoke-test --url about:blank` (`passed: true`, 51 plugins).
 
 ## [0.6.1] - 2027-01-02
 

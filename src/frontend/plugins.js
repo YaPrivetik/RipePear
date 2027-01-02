@@ -699,6 +699,17 @@
     return Number.isFinite(n) ? n : fallbackMs;
   }
 
+  function markInternalVolumeWrite(linear, curved) {
+    const ctrl = runtime.ctrl || window.__PEAR_CONTROL__;
+    if (ctrl && typeof ctrl.markInternalVolume === "function") {
+      ctrl.markInternalVolume(linear, curved);
+      return;
+    }
+    window.__PEAR_LAST_LINEAR_VOL__ = linear;
+    window.__PEAR_LAST_CURVED_VOL__ = curved;
+    window.__PEAR_INTERNAL_VOLUME__ = true;
+  }
+
   function setCrossfadeVolume(video, vol) {
     if (!video) return;
     const rawNum = Number(vol);
@@ -708,6 +719,12 @@
     runtime.lastCrossfadeSetAt = performance.now();
     window.__PEAR_CROSSFADE_ACTIVE__ = true;
     window.__PEAR_INTERNAL_FADE__ = true;
+    const linear = typeof window.__PEAR_PLUGINS__ !== "undefined"
+      && window.__PEAR_PLUGINS__
+      && typeof window.__PEAR_PLUGINS__.invertVolumeCurve === "function"
+      ? window.__PEAR_PLUGINS__.invertVolumeCurve(clamped)
+      : clamped;
+    markInternalVolumeWrite(linear, clamped);
     try {
       video.volume = clamped;
     } finally {
@@ -1529,7 +1546,9 @@
       const delta = e.deltaY < 0 ? step : -step;
       const curLin = window.__PEAR_PLUGINS__ ? window.__PEAR_PLUGINS__.invertVolumeCurve(v.volume) : v.volume;
       const nextLin = Math.max(0, Math.min(1, curLin + delta));
-      v.volume = window.__PEAR_PLUGINS__ ? window.__PEAR_PLUGINS__.applyVolumeCurve(nextLin) : nextLin;
+      const nextCurved = window.__PEAR_PLUGINS__ ? window.__PEAR_PLUGINS__.applyVolumeCurve(nextLin) : nextLin;
+      markInternalVolumeWrite(nextLin, nextCurved);
+      v.volume = nextCurved;
       v.muted = nextLin === 0;
       if (!isEnabled("exponential-volume")) {
         const player = document.getElementById("movie_player");

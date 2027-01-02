@@ -410,6 +410,12 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         InstanceAcquisition::Primary(g) => g,
         _ => panic!("expected api-only primary"),
     };
+    let api_port = std::fs::read_to_string(api_dir.join("instance.port")).unwrap();
+    assert_eq!(
+        api_port.lines().nth(3).map(str::trim),
+        Some("api-only"),
+        "api-only primary must publish its role before another launch can race"
+    );
     let gui_blocked = single_instance::acquire_or_forward(&api_dir, None, |_| {});
     assert!(
         matches!(gui_blocked, InstanceAcquisition::AlreadyRunning),

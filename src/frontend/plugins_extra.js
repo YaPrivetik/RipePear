@@ -159,6 +159,27 @@
     btn.style.setProperty("--pear-timer-progress", String(Math.max(0, Math.min(1, progress || 0))));
   }
 
+  function markInternalVolumeWrite(linear, curved) {
+    const ctrl = getCtrl();
+    if (ctrl && typeof ctrl.markInternalVolume === "function") {
+      ctrl.markInternalVolume(linear, curved);
+      return;
+    }
+    window.__PEAR_LAST_LINEAR_VOL__ = linear;
+    window.__PEAR_LAST_CURVED_VOL__ = curved;
+    window.__PEAR_INTERNAL_VOLUME__ = true;
+  }
+
+  function restoreCurvedVolume(video, curved) {
+    if (!video || !Number.isFinite(curved)) return;
+    const plugins = getPlugins();
+    const linear = plugins && typeof plugins.invertVolumeCurve === "function"
+      ? plugins.invertVolumeCurve(curved)
+      : curved;
+    markInternalVolumeWrite(linear, curved);
+    video.volume = curved;
+  }
+
   function stopSleepTimer(restoreVol) {
     if (sleepState.timerId) {
       clearInterval(sleepState.timerId);
@@ -166,7 +187,7 @@
     }
     if (restoreVol && sleepState.preFadeVol !== null) {
       const v = document.querySelector("video");
-      if (v) v.volume = sleepState.preFadeVol;
+      if (v) restoreCurvedVolume(v, sleepState.preFadeVol);
     }
     window.__PEAR_SLEEP_FADE_ACTIVE__ = false;
     if (!window.__PEAR_CROSSFADE_ACTIVE__) {
@@ -202,7 +223,7 @@
         stopSleepTimer(false);
         if (v) {
           v.pause();
-          if (restore !== null) v.volume = restore;
+          if (restore !== null) restoreCurvedVolume(v, restore);
         } else if (ctrl) {
           ctrl.pause();
         }

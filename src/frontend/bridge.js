@@ -1047,6 +1047,17 @@
       const v = document.querySelector("video");
       if (v && Number.isFinite(sec)) v.currentTime = Math.max(0, sec);
     },
+    markInternalVolume(linear, curved) {
+      const lin = Math.max(0, Math.min(1, Number(linear) || 0));
+      const amp = Math.max(0, Math.min(1, Number(curved) || 0));
+      window.__PEAR_LAST_LINEAR_VOL__ = lin;
+      window.__PEAR_LAST_CURVED_VOL__ = amp;
+      window.__PEAR_INTERNAL_VOLUME__ = true;
+      clearTimeout(window.__PEAR_INTERNAL_VOLUME_TIMER__);
+      window.__PEAR_INTERNAL_VOLUME_TIMER__ = setTimeout(() => {
+        window.__PEAR_INTERNAL_VOLUME__ = false;
+      }, 80);
+    },
     setVolume(pct) {
       const v = document.querySelector("video");
       if (!v) return;
@@ -1055,15 +1066,9 @@
       const curved = (window.__PEAR_PLUGINS__ && window.__PEAR_PLUGINS__.applyVolumeCurve)
         ? window.__PEAR_PLUGINS__.applyVolumeCurve(linear)
         : linear;
-      window.__PEAR_LAST_LINEAR_VOL__ = linear;
-      window.__PEAR_LAST_CURVED_VOL__ = curved;
-      window.__PEAR_INTERNAL_VOLUME__ = true;
+      window.__PEAR_CONTROL__.markInternalVolume(linear, curved);
       v.volume = curved;
       v.muted = clamped === 0;
-      clearTimeout(window.__PEAR_INTERNAL_VOLUME_TIMER__);
-      window.__PEAR_INTERNAL_VOLUME_TIMER__ = setTimeout(() => {
-        window.__PEAR_INTERNAL_VOLUME__ = false;
-      }, 50);
       postIpc({ type: "volumeUpdate", volume: { state: clamped, isMuted: clamped === 0 } });
     },
     toggleMute() {

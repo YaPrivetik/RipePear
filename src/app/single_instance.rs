@@ -118,6 +118,28 @@ fn existing_instance_blocks_without_forward(port_file: &Path, gui_launch: bool) 
     None
 }
 
+fn wait_for_instance_role(port_file: &Path) {
+    for _ in 0..10 {
+        if instance_role(port_file).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn secondary_against_existing(port_file: &Path, forward_url: Option<&str>, gui_launch: bool) -> InstanceAcquisition {
+    wait_for_instance_role(port_file);
+    if let Some(blocked) = existing_instance_blocks_without_forward(port_file, gui_launch) {
+        return blocked;
+    }
+    if try_forward_to_existing(port_file, forward_url) {
+        InstanceAcquisition::SecondaryForwarded
+    } else {
+        warn!("Existing instance mutex held, but forwarding failed or timed out");
+        InstanceAcquisition::SecondaryForwardFailed
+    }
+}
+
 /// Acquires the profile mutex for a headless `--api-only` process without waking a GUI.
 pub fn acquire_api_only(config_dir: &Path) -> InstanceAcquisition {
     acquire_instance(config_dir, None, None::<fn(Option<String>)>, "api-only", false)
@@ -165,28 +187,12 @@ where
                     unsafe {
                         let _ = windows::Win32::Foundation::CloseHandle(h);
                     }
-                    if let Some(blocked) = existing_instance_blocks_without_forward(&port_file, gui_launch)
-                    {
-                        return blocked;
-                    }
-                    if try_forward_to_existing(&port_file, forward_url) {
-                        return InstanceAcquisition::SecondaryForwarded;
-                    }
-                    warn!("Existing instance mutex held, but forwarding failed or timed out");
-                    return InstanceAcquisition::SecondaryForwardFailed;
+                    return secondary_against_existing(&port_file, forward_url, gui_launch);
                 }
                 Some(h)
             }
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-                if let Some(blocked) = existing_instance_blocks_without_forward(&port_file, gui_launch)
-                {
-                    return blocked;
-                }
-                if try_forward_to_existing(&port_file, forward_url) {
-                    return InstanceAcquisition::SecondaryForwarded;
-                }
-                warn!("Existing instance mutex denied access and wake forwarding failed");
-                return InstanceAcquisition::SecondaryForwardFailed;
+                return secondary_against_existing(&port_file, forward_url, gui_launch);
             }
             Err(e) => {
                 warn!("CreateMutexW failed: {}", e);
@@ -197,6 +203,7 @@ where
 
     #[cfg(not(windows))]
     if port_file.exists() {
+        wait_for_instance_role(&port_file);
         if let Some(blocked) = existing_instance_blocks_without_forward(&port_file, gui_launch) {
             return blocked;
         }
@@ -212,10 +219,14 @@ where
     let mut listen_addr = None;
     let mut listener_thread = None;
 
+    let token = generate_instance_token();
+    // Publish the role before the wake listener is ready so a concurrent GUI/--api-only
+    // launch cannot treat a missing role as a same-mode instance and forward FOCUS.
+    write_port_file_atomic(&port_file, 0, std::process::id(), &token, role);
+
     if let Ok(listener) = TcpListener::bind("127.0.0.1:0")
         && let Ok(addr) = listener.local_addr()
     {
-        let token = generate_instance_token();
         write_port_file_atomic(&port_file, addr.port(), std::process::id(), &token, role);
         listen_addr = Some(addr);
         let stop_flag = Arc::clone(&stop);
@@ -320,7 +331,7 @@ fn try_forward_to_existing(port_file: &Path, forward_url: Option<&str>) -> bool 
             let pid_opt = lines.next().and_then(|s| s.trim().parse::<u32>().ok());
             let token_opt = lines.next().map(|s| s.trim().to_string());
 
-            if let Some(port) = port_opt {
+            if let Some(port) = port_opt.filter(|p| *p != 0) {
                 let Some(tok) = token_opt.filter(|t| !t.is_empty()) else {
                     warn!("Refusing to forward wake message: missing token in instance.port");
                     if attempt < 9 {
