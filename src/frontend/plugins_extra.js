@@ -128,6 +128,9 @@
     pop.style.top = top + "px";
     activePopover = pop;
     activePopoverOwner = ownerId;
+    pop.setAttribute("role", "dialog");
+    const first = pop.querySelector("button, input, select, textarea, [tabindex]");
+    if (first && typeof first.focus === "function") first.focus();
   }
 
   // =========================================================================
@@ -346,6 +349,12 @@
       seek.max = "100";
       seek.value = "0";
       seek.setAttribute("aria-label", L("Позиция трека", "Track position"));
+      const markSeekDrag = (dragging) => {
+        seek.dataset.dragging = dragging ? "1" : "";
+      };
+      seek.addEventListener("pointerdown", () => markSeekDrag(true));
+      seek.addEventListener("pointerup", () => markSeekDrag(false));
+      seek.addEventListener("pointercancel", () => markSeekDrag(false));
       seek.addEventListener("input", () => {
         const v = document.querySelector("video");
         if (v && Number.isFinite(v.duration) && v.duration > 0) {
@@ -466,8 +475,11 @@
   function tryResumePosition(video) {
     if (!isEnabled("resume-position") || !video) return;
     const rt = getRuntime();
-    const vid = rt && rt.currentVideoId;
-    if (!vid || resumePromptedForId === vid) return;
+    const liveId = (window.__PEAR_CONTROL__ && typeof window.__PEAR_CONTROL__.getVideoId === "function")
+      ? window.__PEAR_CONTROL__.getVideoId()
+      : "";
+    const vid = (rt && rt.currentVideoId) || liveId;
+    if (!vid || (liveId && liveId !== vid) || resumePromptedForId === vid) return;
     const cfg = pCfg("resume-position");
     const minDur = Math.max(30, Number(cfg.minDurationSecs || 300));
     if (!Number.isFinite(video.duration) || video.duration < minDur) return;
@@ -1519,7 +1531,7 @@
         const miniSeek = document.getElementById("pear-mini-seek");
         const miniCur = document.getElementById("pear-mini-cur");
         const miniDur = document.getElementById("pear-mini-dur");
-        if (miniSeek && video && Number.isFinite(video.duration) && video.duration > 0) {
+        if (miniSeek && miniSeek.dataset.dragging !== "1" && video && Number.isFinite(video.duration) && video.duration > 0) {
           miniSeek.value = String(Math.round((elapsed / video.duration) * 100));
           if (miniCur) miniCur.textContent = formatTime(elapsed);
           if (miniDur) miniDur.textContent = formatTime(video.duration);

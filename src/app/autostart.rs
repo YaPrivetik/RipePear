@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tracing::warn;
 
 #[cfg(windows)]
@@ -7,7 +9,7 @@ const VALUE_NAME: &str = "RipePear";
 #[cfg(windows)]
 const LEGACY_VALUE_NAME: &str = "PearDesktopRs";
 
-pub fn set_start_at_login(enabled: bool) {
+pub fn set_start_at_login(enabled: bool, config_dir: Option<&Path>) {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -78,10 +80,18 @@ pub fn set_start_at_login(enabled: bool) {
                     } else {
                         &wide_raw[..]
                     };
-                    let mut cmd_w = Vec::with_capacity(exe_slice.len() + 3);
+                    let mut cmd_w = Vec::with_capacity(exe_slice.len() + 32);
                     cmd_w.push(b'"' as u16);
                     cmd_w.extend_from_slice(exe_slice);
                     cmd_w.push(b'"' as u16);
+                    if let Some(dir) = config_dir {
+                        let dir_os = dir.as_os_str();
+                        if !dir_os.is_empty() {
+                            cmd_w.extend(" --config-dir \"".encode_utf16());
+                            cmd_w.extend(dir_os.encode_wide());
+                            cmd_w.push(b'"' as u16);
+                        }
+                    }
                     cmd_w.push(0);
 
                     let Some(byte_len) = cmd_w.len().checked_mul(2) else {
@@ -124,5 +134,6 @@ pub fn set_start_at_login(enabled: bool) {
     #[cfg(not(windows))]
     {
         let _ = enabled;
+        let _ = config_dir;
     }
 }

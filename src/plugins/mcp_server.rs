@@ -1452,6 +1452,9 @@ async fn execute_tool(name: &str, args: &Value, state: &Arc<McpState>) -> Value 
             }
             let mut lyr_cfg: SyncedLyricsConfig =
                 state.config_store.get().plugin_config("synced-lyrics");
+            if !lyr_cfg.enabled {
+                return tool_err("Synced lyrics plugin is disabled");
+            }
             if lyr_cfg.source.trim().eq_ignore_ascii_case("ytmusic") {
                 lyr_cfg.source = "auto".into();
             }

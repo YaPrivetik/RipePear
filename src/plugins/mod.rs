@@ -16,7 +16,7 @@ pub mod synced_lyrics;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify, mpsc, watch};
@@ -109,6 +109,7 @@ pub struct PluginRuntimeManager {
     config_notify: Arc<Notify>,
     history_flush_notify: Arc<Notify>,
     history_dirty: Arc<AtomicBool>,
+    history_gen: Arc<AtomicU64>,
     api_bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     mcp_bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     window_focused: Arc<AtomicBool>,
@@ -183,6 +184,7 @@ impl PluginRuntimeManager {
             config_notify: Arc::new(Notify::new()),
             history_flush_notify: Arc::new(Notify::new()),
             history_dirty: Arc::new(AtomicBool::new(false)),
+            history_gen: Arc::new(AtomicU64::new(0)),
             api_bound_addr: Arc::new(Mutex::new(None)),
             mcp_bound_addr: Arc::new(Mutex::new(None)),
             window_focused: Arc::new(AtomicBool::new(true)),
@@ -312,6 +314,7 @@ impl PluginRuntimeManager {
         if !self.history_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
+        let snapshot_gen = self.history_gen.load(Ordering::Acquire);
         let snapshot = {
             let store = self.history.lock().await;
             store.persistence_snapshot()
@@ -323,7 +326,12 @@ impl PluginRuntimeManager {
         match tokio::task::spawn_blocking(move || HistoryStore::save_entries_atomic(&path, &entries))
             .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                if self.history_gen.load(Ordering::Acquire) != snapshot_gen {
+                    self.history_dirty.store(true, Ordering::Release);
+                    self.history_flush_notify.notify_one();
+                }
+            }
             Ok(Err(e)) => {
                 warn!("Failed to persist history.json (will retry): {}", e);
                 self.history_dirty.store(true, Ordering::Release);
@@ -713,6 +721,11 @@ impl PluginRuntimeManager {
         {
             let mut active = self.active_downloads.lock().await;
             if active.contains_key(&video_id) {
+                let lang = self.current_lang();
+                self.send_notification(BackendNotification::Toast {
+                    message: tr(lang, "toast.download_started").to_string(),
+                    duration_ms: 1800,
+                });
                 return;
             }
             active.insert(video_id.clone(), cancel_tx);
@@ -909,6 +922,7 @@ impl PluginRuntimeManager {
             let mut store = self.history.lock().await;
             store.clear_in_memory();
         }
+        self.history_gen.fetch_add(1, Ordering::AcqRel);
         self.history_dirty.store(true, Ordering::Release);
         self.history_flush_notify.notify_one();
         self.send_notification(BackendNotification::HistoryData {
@@ -1077,7 +1091,7 @@ impl PluginRuntimeManager {
     async fn run_event_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         let mut rx = self.player.subscribe();
         let scrobbler_client = Arc::new(ScrobblerClient::from_strict_client(self.http.clone()));
-        let mut scrobble_tracker = ScrobbleTracker::default();
+        let scrobble_tracker = Arc::new(tokio::sync::Mutex::new(ScrobbleTracker::default()));
         let mut history_tracker = HistoryTracker::default();
         let mut ap_state = AutoPauseState::default();
         let mut was_paused = true;
@@ -1325,6 +1339,12 @@ impl PluginRuntimeManager {
                     if !ap_enabled {
                         ap_state.paused_by_lock = false;
                     }
+                    if !self.config_store.get().is_plugin_enabled("downloader") {
+                        let active = self.active_downloads.lock().await;
+                        for tx in active.values() {
+                            let _ = tx.send(true);
+                        }
+                    }
                     if !cached_disc_cfg.enabled {
                         let _ = discord_tx.send(Some((None, false, 0.0, cached_disc_cfg.clone())));
                     } else if !self.smoke_mode {
@@ -1396,7 +1416,10 @@ impl PluginRuntimeManager {
 
                             history_tracker.on_track_changed(&song);
                             // Always reset scrobble tracker on track change so re-enabling mid-track never skips.
-                            scrobble_tracker.on_track_changed_with_meta(&song.video_id, &song.title, &song.artist);
+                            scrobble_tracker
+                                .lock()
+                                .await
+                                .on_track_changed_with_meta(&song.video_id, &song.title, &song.artist);
 
                             let focused = self.window_focused.load(Ordering::Relaxed);
                             if notif_cfg.enabled && !self.smoke_mode && !(notif_cfg.hide_when_focused && focused) {
@@ -1405,13 +1428,22 @@ impl PluginRuntimeManager {
 
                             if video_scrob_cfg.enabled
                                 && scrobbler::should_scrobble_media(&song, &video_scrob_cfg)
-                                && scrobble_tracker.mark_now_playing_needed()
                             {
-                                let sc = Arc::clone(&scrobbler_client);
-                                let s = song.clone();
-                                tokio::spawn(async move {
-                                    sc.send_now_playing(&s, &video_scrob_cfg).await;
-                                });
+                                let play_gen = {
+                                    let mut tracker = scrobble_tracker.lock().await;
+                                    tracker
+                                        .mark_now_playing_needed()
+                                        .then(|| tracker.play_generation())
+                                };
+                                if let Some(play_gen) = play_gen {
+                                    let sc = Arc::clone(&scrobbler_client);
+                                    let s = song.clone();
+                                    let tracker = Arc::clone(&scrobble_tracker);
+                                    tokio::spawn(async move {
+                                        let ok = sc.send_now_playing(&s, &video_scrob_cfg).await;
+                                        tracker.lock().await.confirm_now_playing(play_gen, ok);
+                                    });
+                                }
                             }
 
                             if cached_disc_cfg.enabled && !self.smoke_mode {
@@ -1431,14 +1463,23 @@ impl PluginRuntimeManager {
                             let (playing, elapsed) = self.player.playback_status().await;
                             if scrob_cfg.enabled
                                 && scrobbler::should_scrobble_media(&song, &scrob_cfg)
-                                && scrobble_tracker.mark_now_playing_needed()
                             {
-                                let sc = Arc::clone(&scrobbler_client);
-                                let s = song.clone();
-                                let sc_cfg = scrob_cfg.clone();
-                                tokio::spawn(async move {
-                                    sc.send_now_playing(&s, &sc_cfg).await;
-                                });
+                                let play_gen = {
+                                    let mut tracker = scrobble_tracker.lock().await;
+                                    tracker
+                                        .mark_now_playing_needed()
+                                        .then(|| tracker.play_generation())
+                                };
+                                if let Some(play_gen) = play_gen {
+                                    let sc = Arc::clone(&scrobbler_client);
+                                    let s = song.clone();
+                                    let sc_cfg = scrob_cfg.clone();
+                                    let tracker = Arc::clone(&scrobble_tracker);
+                                    tokio::spawn(async move {
+                                        let ok = sc.send_now_playing(&s, &sc_cfg).await;
+                                        tracker.lock().await.confirm_now_playing(play_gen, ok);
+                                    });
+                                }
                             }
                             if cached_disc_cfg.enabled && !self.smoke_mode {
                                 let _ = discord_tx.send(Some((Some(*song.clone()), playing, elapsed, cached_disc_cfg.clone())));
@@ -1534,25 +1575,42 @@ impl PluginRuntimeManager {
                                     let _ = tuna_tx.send(Some((song.clone(), playing, position, tuna_cfg_hot.clone())));
                                 }
                                 if scrob_cfg.enabled {
-                                    let scrobbled = scrobble_tracker.on_position(position, song, &scrob_cfg);
-                                    if scrobbler::should_scrobble_media(song, &scrob_cfg)
-                                        && scrobble_tracker.mark_now_playing_needed()
-                                    {
-                                        let sc = Arc::clone(&scrobbler_client);
-                                        let s = Box::new(song.clone());
-                                        let sc_cfg = scrob_cfg.clone();
-                                        tokio::spawn(async move {
-                                            sc.send_now_playing(&s, &sc_cfg).await;
-                                        });
+                                    let (scrobbled, scrobble_gen) = {
+                                        let mut tracker = scrobble_tracker.lock().await;
+                                        let fired = tracker.on_position(position, song, &scrob_cfg);
+                                        (fired, tracker.play_generation())
+                                    };
+                                    if scrobbler::should_scrobble_media(song, &scrob_cfg) {
+                                        let play_gen = {
+                                            let mut tracker = scrobble_tracker.lock().await;
+                                            tracker
+                                                .mark_now_playing_needed()
+                                                .then(|| tracker.play_generation())
+                                        };
+                                        if let Some(play_gen) = play_gen {
+                                            let sc = Arc::clone(&scrobbler_client);
+                                            let s = Box::new(song.clone());
+                                            let sc_cfg = scrob_cfg.clone();
+                                            let tracker = Arc::clone(&scrobble_tracker);
+                                            tokio::spawn(async move {
+                                                let ok = sc.send_now_playing(&s, &sc_cfg).await;
+                                                tracker.lock().await.confirm_now_playing(play_gen, ok);
+                                            });
+                                        }
                                     }
                                     if scrobbled {
                                         info!("Scrobbling '{}' by '{}'", song.title, song.artist);
+                                        let play_gen = scrobble_gen;
                                         let sc = Arc::clone(&scrobbler_client);
                                         let s = Box::new(song.clone());
                                         let sc_cfg = scrob_cfg.clone();
                                         let ntx = self.notify_tx.clone();
+                                        let tracker = Arc::clone(&scrobble_tracker);
                                         tokio::spawn(async move {
-                                            if let Some((ok, message)) = sc.send_scrobble(&s, &sc_cfg).await {
+                                            let result = sc.send_scrobble(&s, &sc_cfg).await;
+                                            let ok = result.as_ref().is_some_and(|(ok, _)| *ok);
+                                            tracker.lock().await.confirm_scrobble(play_gen, ok);
+                                            if let Some((ok, message)) = result {
                                                 let _ = ntx.try_send(BackendNotification::ScrobbleStatus { ok, message });
                                             }
                                         });

@@ -332,7 +332,9 @@ async fn chaos_concurrency_api_spam_and_single_instance_unicode_url() {
         let _ = wake_tx.try_send(u);
     }) {
         InstanceAcquisition::Primary(g) => g,
-        InstanceAcquisition::SecondaryForwarded | InstanceAcquisition::SecondaryForwardFailed => {
+        InstanceAcquisition::SecondaryForwarded
+        | InstanceAcquisition::SecondaryForwardFailed
+        | InstanceAcquisition::Failed => {
             panic!("expected primary acquisition")
         }
     };

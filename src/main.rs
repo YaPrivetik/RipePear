@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 #[cfg(windows)]
 fn attach_parent_console_if_needed(args: &CliArgs) {
-    if args.help || args.version || args.smoke_test || args.api_only {
+    if args.help || args.version || args.smoke_test || args.api_only || args.mcp_stdio {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);

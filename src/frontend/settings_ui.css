@@ -1229,7 +1229,9 @@
 .pear-search-input:focus-visible,
 .pear-search-clear:focus-visible,
 .pear-history-row:focus-visible,
-.pear-chip-del:focus-visible {
+.pear-chip-del:focus-visible,
+.pear-subconfig input[type="range"]:focus-visible,
+.pear-eq-band input[type="range"]:focus-visible {
   outline: 2px solid var(--pear-ui-accent);
   outline-offset: 2px;
 }

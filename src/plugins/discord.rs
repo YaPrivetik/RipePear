@@ -173,12 +173,15 @@ pub fn build_set_activity_payload(
 
     let mut buttons = Vec::new();
     if cfg.play_on_youtube_music {
+        let fallback = format!("https://music.youtube.com/watch?v={}", song.video_id);
         let target_url = song
             .url
-            .clone()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| format!("https://music.youtube.com/watch?v={}", song.video_id));
-        if !target_url.is_empty() {
+            .as_deref()
+            .filter(|u| is_safe_discord_ytm_url(u))
+            .map(str::to_string)
+            .unwrap_or(fallback);
+        if crate::security::is_valid_video_id(&song.video_id) || is_safe_discord_ytm_url(&target_url)
+        {
             buttons.push(serde_json::json!({
                 "label": "Play on YouTube Music",
                 "url": target_url,
@@ -202,6 +205,17 @@ pub fn build_set_activity_payload(
             "activity": serde_json::Value::Object(activity),
         },
         "nonce": nonce.to_string(),
+    })
+}
+
+fn is_safe_discord_ytm_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && matches!(u.port(), None | Some(443))
+            && u.host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
     })
 }
 
@@ -428,17 +442,30 @@ impl DiscordClient {
             let mut closed = false;
             if res.is_ok() {
                 let mut drain = [0u8; 4096];
-                match pipe.try_read(&mut drain) {
-                    Ok(0) => closed = true,
-                    Ok(n) => {
-                        if decode_ipc_frame(&drain[..n])
-                            .is_some_and(|(op, _)| op == IpcOpcode::Close as u32)
-                        {
+                loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(60),
+                        pipe.read(&mut drain),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) => {
                             closed = true;
+                            break;
                         }
+                        Ok(Ok(n)) => {
+                            if decode_ipc_frame(&drain[..n])
+                                .is_some_and(|(op, _)| op == IpcOpcode::Close as u32)
+                            {
+                                closed = true;
+                                break;
+                            }
+                            if n < drain.len() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => closed = true,
                 }
             }
             (res, closed)
@@ -537,6 +564,12 @@ mod tests {
         assert_eq!(act["state"], "Queen");
         assert!(act["timestamps"]["start"].is_u64());
         assert_eq!(act["buttons"].as_array().unwrap().len(), 2);
+
+        let mut evil = song.clone();
+        evil.url = Some("https://evil.example/".into());
+        let blocked = build_set_activity_payload(Some(&evil), true, 42.0, &cfg, 8);
+        let btn = &blocked["args"]["activity"]["buttons"][0]["url"];
+        assert_eq!(btn, "https://music.youtube.com/watch?v=fJ9rUzIMcZQ");
     }
 
     #[test]

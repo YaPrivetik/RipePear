@@ -42,6 +42,13 @@ pub enum InstanceAcquisition {
     Primary(SingleInstanceGuard),
     SecondaryForwarded,
     SecondaryForwardFailed,
+    Failed,
+}
+
+impl SingleInstanceGuard {
+    pub fn is_listening(&self) -> bool {
+        self.listen_addr.is_some()
+    }
 }
 
 fn normalize_path_for_hash(config_dir: &Path) -> String {
@@ -137,7 +144,7 @@ where
             }
             Err(e) => {
                 warn!("CreateMutexW failed: {}", e);
-                None
+                return InstanceAcquisition::Failed;
             }
         }
     };

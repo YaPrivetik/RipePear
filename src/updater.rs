@@ -63,6 +63,10 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn is_newer_version(latest_tag: &str, current_version: &str) -> bool {
+    let latest_core = latest_tag.trim().trim_start_matches(['v', 'V']);
+    if latest_core.contains('-') {
+        return false;
+    }
     match (parse_semver(latest_tag), parse_semver(current_version)) {
         (Some(latest), Some(cur)) => latest > cur,
         _ => false,
@@ -270,6 +274,11 @@ pub async fn check_latest_release(
             rel.tag_name
         )
     };
+
+    if expected_sha256.is_none() || expected_sig_url.is_none() {
+        warn!("Latest release is missing SHA-256 digest or Ed25519 signature; ignoring update");
+        return Ok(None);
+    }
 
     Ok(Some(UpdateInfo {
         version,
@@ -495,7 +504,7 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "0.9.9"));
         assert!(!is_newer_version("v0.3.0", "0.3.0"));
         assert!(!is_newer_version("v0.2.9", "0.3.0"));
-        assert!(is_newer_version("0.3.1-rc.1", "0.3.0"));
+        assert!(!is_newer_version("0.3.1-rc.1", "0.3.0"));
     }
 
     #[test]

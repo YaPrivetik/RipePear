@@ -284,7 +284,12 @@ impl OsMediaControls {
                     MediaControlEvent::Previous => Some(PlayerControlCommand::Previous),
                     MediaControlEvent::Stop => Some(PlayerControlCommand::Pause),
                     MediaControlEvent::SetPosition(pos) => {
-                        Some(PlayerControlCommand::SeekTo(pos.0.as_secs_f64()))
+                        let cmd = PlayerControlCommand::SeekTo(pos.0.as_secs_f64());
+                        if crate::plugins::api_server::validate_remote_command(&cmd).is_ok() {
+                            Some(cmd)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };

@@ -36,9 +36,10 @@ const DPAPI_PREFIX: &str = "dpapi:";
 
 /// Encrypts a secret string at rest using Windows DPAPI (`CryptProtectData`, current user scope).
 /// Already-protected or empty strings are returned unchanged.
-pub fn protect_secret_at_rest(plain: &str) -> String {
+/// On protect failure the original plaintext is **not** returned; callers must refuse the save.
+pub fn try_protect_secret_at_rest(plain: &str) -> Result<String, &'static str> {
     if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
-        return plain.to_string();
+        return Ok(plain.to_string());
     }
     #[cfg(windows)]
     {
@@ -48,7 +49,7 @@ pub fn protect_secret_at_rest(plain: &str) -> String {
         };
         let input_bytes = plain.as_bytes();
         let Ok(cb_data) = u32::try_from(input_bytes.len()) else {
-            return plain.to_string();
+            return Err("secret too large for DPAPI");
         };
         let data_in = CRYPT_INTEGER_BLOB {
             cbData: cb_data,
@@ -68,7 +69,7 @@ pub fn protect_secret_at_rest(plain: &str) -> String {
             .is_ok()
         };
         if !ok || data_out.pbData.is_null() {
-            return plain.to_string();
+            return Err("DPAPI CryptProtectData failed");
         }
         let protected = unsafe {
             std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
@@ -78,12 +79,18 @@ pub fn protect_secret_at_rest(plain: &str) -> String {
                 data_out.pbData as *mut std::ffi::c_void,
             )));
         }
-        format!("{DPAPI_PREFIX}{}", hex_encode(&protected))
+        Ok(format!("{DPAPI_PREFIX}{}", hex_encode(&protected)))
     }
     #[cfg(not(windows))]
     {
-        plain.to_string()
+        Ok(plain.to_string())
     }
+}
+
+/// Encrypts a secret for tests and non-save call sites.
+/// Prefer [`try_protect_secret_at_rest`] on persistence paths.
+pub fn protect_secret_at_rest(plain: &str) -> String {
+    try_protect_secret_at_rest(plain).unwrap_or_else(|_| String::new())
 }
 
 /// Decrypts a `dpapi:`-prefixed secret string via Windows DPAPI (`CryptUnprotectData`).

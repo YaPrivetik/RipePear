@@ -293,3 +293,58 @@ async fn api_server_websocket_filters_internal_commands_and_checks_origin_when_u
         .unwrap();
     assert_eq!(received, PlayerControlCommand::TogglePlay);
 }
+
+#[tokio::test]
+async fn api_websocket_rejects_commands_after_client_revoke() {
+    let tmp = TempDir::new().unwrap();
+    let config_store = ConfigStore::load_from_dir(tmp.path());
+    let api_cfg = ApiServerConfig {
+        enabled: true,
+        hostname: "127.0.0.1".into(),
+        port: 0,
+        auth_strategy: AuthStrategy::AuthAtFirst,
+        secret: "integration-test-secret".into(),
+        authorized_clients: vec![],
+    };
+    config_store.update(|c| c.set_plugin_config("api-server", &api_cfg));
+    let player = SharedPlayerState::new();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+    let state = ApiState {
+        player,
+        config_store: config_store.clone(),
+        cmd_tx,
+    };
+    let (listener, addr) = api_server::bind_listener(&api_cfg).await.unwrap();
+    tokio::spawn(async move {
+        let _ = api_server::serve_with_listener(listener, state).await;
+    });
+
+    let token = api_server::register_client_and_issue_token(&config_store, "ws-client").unwrap();
+    let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/api/v1/ws"))
+        .header("Host", addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(())
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let _ = ws.next().await;
+
+    config_store.update(|c| {
+        let mut cfg: ApiServerConfig = c.plugin_config("api-server");
+        cfg.authorized_clients.clear();
+        c.set_plugin_config("api-server", &cfg);
+    });
+
+    ws.send(Message::Text(r#"{"action":"togglePlay"}"#.into()))
+        .await
+        .unwrap();
+    let denied = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv()).await;
+    assert!(
+        denied.is_err(),
+        "revoked WebSocket client must not dispatch playback commands"
+    );
+}

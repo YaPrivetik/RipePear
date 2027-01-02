@@ -400,8 +400,8 @@
       field.appendChild(sel);
       box.appendChild(field);
       box.appendChild(el("div", "pear-card-desc", L(
-        "AudioContext создаётся лениво и автоматически приостанавливается на паузе или при сворачивании окна.",
-        "AudioContext is created lazily and automatically suspended when paused or hidden."
+        "AudioContext создаётся лениво и приостанавливается на паузе. Визуализатор останавливается, когда окно скрыто.",
+        "AudioContext is created lazily and suspended on pause. The visualizer stops while the window is hidden."
       )));
       return box;
     }
@@ -1479,9 +1479,9 @@
       tgtField.appendChild(el("span", "", L("Целевая громкость", "Target Loudness")));
       const sel = el("select", "pear-select");
       for (const [val, lbl] of [
-        [-16, L("-16 LUFS (Тише)", "-16 LUFS (Quiet)")],
-        [-14, L("-14 LUFS (Баланс)", "-14 LUFS (Balanced)")],
-        [-11, L("-11 LUFS (Громче)", "-11 LUFS (Loud)")],
+        [-16, L("-16 dB RMS (Тише)", "-16 dB RMS (Quiet)")],
+        [-14, L("-14 dB RMS (Баланс)", "-14 dB RMS (Balanced)")],
+        [-11, L("-11 dB RMS (Громче)", "-11 dB RMS (Loud)")],
       ]) {
         const o = el("option", "", lbl);
         o.value = String(val);
@@ -2228,6 +2228,12 @@
       sIn.placeholder = t("settings.search_placeholder", L("Поиск плагинов...", "Search plugins..."));
       sIn.setAttribute("aria-label", sIn.placeholder);
     }
+    const modal = state.overlay.querySelector(".pear-modal");
+    if (modal) modal.setAttribute("aria-label", L("Настройки RipePear", "RipePear Settings"));
+    const closeBtn = state.overlay.querySelector(".pear-close-btn");
+    if (closeBtn) closeBtn.setAttribute("aria-label", L("Закрыть настройки", "Close settings"));
+    const clearBtn = state.overlay.querySelector(".pear-search-clear");
+    if (clearBtn) clearBtn.setAttribute("aria-label", L("Очистить поиск", "Clear search"));
   }
 
   function renderBody(resetScroll) {

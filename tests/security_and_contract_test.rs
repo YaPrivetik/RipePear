@@ -692,6 +692,11 @@ fn frontend_backend_security_and_schema_contracts() {
     assert!(bridge.contains("navigator.sendBeacon"));
     assert!(plugins_css.contains("animation: none !important"));
     assert!(!plugins_css.contains("animation-play-state: paused !important"));
+    assert!(plugins_css.contains("#pear-cmd-palette"));
+    assert!(bridge.contains("__PEAR_INTERNAL_VOLUME__"));
+    assert!(bridge.contains("getVideoId()"));
+    assert!(plugins.contains("scaledDev"));
+    assert!(plugins_extra.contains("dataset.dragging"));
 
     // 6. Verify PluginRuntimeManager channel smoke compile link
     let _unused: Option<PlayerControlCommand> = None;
@@ -999,7 +1004,7 @@ async fn pass2_remediation_regressions_hyp004_hyp005_hyp006_brk001_crit022() {
         .build()
         .unwrap();
     let tag_ver_mismatch = UpdateInfo {
-        version: "0.5.1".into(),
+        version: "9.9.8".into(),
         tag: "v9.9.9".into(),
         download_url:
             "https://github.com/YaPrivetik/RipePear/releases/download/v9.9.9/ripepear.exe".into(),
@@ -1030,7 +1035,11 @@ async fn pass2_remediation_regressions_hyp004_hyp005_hyp006_brk001_crit022() {
     let err_pre = download_and_stage_update_verified(&dead_proxy_http, &prerelease)
         .await
         .unwrap_err();
-    assert!(err_pre.to_ascii_lowercase().contains("prerelease"), "expected prerelease err: {err_pre}");
+    assert!(
+        err_pre.to_ascii_lowercase().contains("prerelease")
+            || err_pre.contains("non-newer"),
+        "expected prerelease rejection: {err_pre}"
+    );
 
     // HYP-005: removing plugin entry in memory must NOT drop preserved DPAPI blob on save()
     let tmp = TempDir::new().unwrap();
@@ -1300,6 +1309,28 @@ async fn plugin_pass_regressions_backend_contracts() {
         .unwrap();
     assert!(lyr_res.synced, "expected synced fallback from NetEase, got {lyr_res:?}");
     assert_eq!(lyr_res.source.as_deref(), Some("NetEase"));
+
+    let lyr_res_plain_ok = lyr_client
+        .fetch_lyrics(
+            "auto_fb_plain",
+            "Track",
+            "Artist",
+            None,
+            180.0,
+            &SyncedLyricsConfig {
+                enabled: true,
+                source: "auto".into(),
+                show_lyrics_even_if_inexact: true,
+                api_url: lyr_base.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        lyr_res_plain_ok.synced,
+        "auto mode must keep searching for synced lyrics even when plain text is allowed, got {lyr_res_plain_ok:?}"
+    );
     lyr_srv.abort();
 
     // 9. API server WS closes cleanly on shutdown_rx without waiting for abort

@@ -115,6 +115,8 @@
       el = document.createElement("div");
       el.id = "pear-toast-banner";
       el.className = "pear-toast";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
       document.body.appendChild(el);
     }
     while (el.firstChild) el.removeChild(el.firstChild);
@@ -132,6 +134,8 @@
       el = document.createElement("div");
       el.id = "pear-toast-banner";
       el.className = "pear-toast";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
       document.body.appendChild(el);
     }
     while (el.firstChild) el.removeChild(el.firstChild);
@@ -947,11 +951,24 @@
       }
     });
     video.addEventListener("volumechange", () => {
-      if (window.__PEAR_INTERNAL_FADE__) return;
-      const raw = video.volume || 0;
-      const linear = (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.invertVolumeCurve === "function")
-        ? window.__PEAR_PLUGINS__.invertVolumeCurve(raw)
-        : raw;
+      if (window.__PEAR_INTERNAL_FADE__ || window.__PEAR_INTERNAL_VOLUME__) return;
+      let raw = video.volume || 0;
+      const plugins = window.__PEAR_PLUGINS__;
+      const exponential = plugins && typeof plugins.applyVolumeCurve === "function"
+        && typeof plugins.invertVolumeCurve === "function";
+      if (exponential) {
+        const alreadyCurved = Math.abs(plugins.applyVolumeCurve(plugins.invertVolumeCurve(raw)) - raw) < 0.002;
+        if (!alreadyCurved) {
+          const curved = plugins.applyVolumeCurve(raw);
+          if (Math.abs(curved - raw) > 0.001) {
+            window.__PEAR_INTERNAL_VOLUME__ = true;
+            video.volume = curved;
+            window.__PEAR_INTERNAL_VOLUME__ = false;
+            raw = curved;
+          }
+        }
+      }
+      const linear = exponential ? plugins.invertVolumeCurve(raw) : raw;
       const vol = Math.round(Math.max(0, Math.min(1, linear)) * 100);
       postIpc({ type: "volumeUpdate", volume: { state: vol, isMuted: Boolean(video.muted) } });
       if (window.__PEAR_PLUGINS__ && typeof window.__PEAR_PLUGINS__.onVolumeChanged === "function") {
@@ -1014,11 +1031,13 @@
       const v = document.querySelector("video");
       if (!v) return;
       const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+      window.__PEAR_INTERNAL_VOLUME__ = true;
       if (window.__PEAR_PLUGINS__ && window.__PEAR_PLUGINS__.applyVolumeCurve) {
         v.volume = window.__PEAR_PLUGINS__.applyVolumeCurve(clamped / 100);
       } else {
         v.volume = clamped / 100;
       }
+      window.__PEAR_INTERNAL_VOLUME__ = false;
       v.muted = clamped === 0;
       postIpc({ type: "volumeUpdate", volume: { state: clamped, isMuted: clamped === 0 } });
     },
@@ -1383,6 +1402,9 @@
     },
     getState() {
       return state;
+    },
+    getVideoId() {
+      return getActiveVideoId();
     },
     showToast,
     showActionToast,

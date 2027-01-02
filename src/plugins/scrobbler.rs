@@ -121,6 +121,9 @@ pub struct ScrobbleTracker {
     current_key: Option<(String, String, String)>,
     now_playing_sent: bool,
     scrobbled: bool,
+    now_playing_in_flight: bool,
+    scrobble_in_flight: bool,
+    play_gen: u64,
     accumulated_play_secs: f64,
     last_position: Option<f64>,
 }
@@ -134,19 +137,50 @@ impl ScrobbleTracker {
         let key = (video_id.to_string(), title.to_string(), artist.to_string());
         if self.current_key.as_ref() != Some(&key) {
             self.current_key = Some(key);
-            self.now_playing_sent = false;
-            self.scrobbled = false;
-            self.accumulated_play_secs = 0.0;
-            self.last_position = None;
+            self.reset_play_cycle();
         }
     }
 
+    pub fn play_generation(&self) -> u64 {
+        self.play_gen
+    }
+
+    fn reset_play_cycle(&mut self) {
+        self.play_gen = self.play_gen.wrapping_add(1);
+        self.now_playing_sent = false;
+        self.scrobbled = false;
+        self.now_playing_in_flight = false;
+        self.scrobble_in_flight = false;
+        self.accumulated_play_secs = 0.0;
+        self.last_position = None;
+    }
+
     pub fn mark_now_playing_needed(&mut self) -> bool {
-        if self.now_playing_sent {
+        if self.now_playing_sent || self.now_playing_in_flight {
             false
         } else {
-            self.now_playing_sent = true;
+            self.now_playing_in_flight = true;
             true
+        }
+    }
+
+    pub fn confirm_now_playing(&mut self, generation: u64, ok: bool) {
+        if generation != self.play_gen {
+            return;
+        }
+        self.now_playing_in_flight = false;
+        if ok {
+            self.now_playing_sent = true;
+        }
+    }
+
+    pub fn confirm_scrobble(&mut self, generation: u64, ok: bool) {
+        if generation != self.play_gen {
+            return;
+        }
+        self.scrobble_in_flight = false;
+        if ok {
+            self.scrobbled = true;
         }
     }
 
@@ -156,17 +190,15 @@ impl ScrobbleTracker {
             return false;
         }
         if let Some(prev) = self.last_position
-            && self.scrobbled
+            && (self.scrobbled || self.scrobble_in_flight)
             && prev > 30.0
             && position < 3.0
         {
             // RepeatMode::One loops the same track without emitting VideoChanged.
-            self.scrobbled = false;
-            self.accumulated_play_secs = 0.0;
-            self.now_playing_sent = false;
+            self.reset_play_cycle();
         }
 
-        if self.scrobbled || !should_scrobble_media(song, cfg) {
+        if self.scrobbled || self.scrobble_in_flight || !should_scrobble_media(song, cfg) {
             self.last_position = Some(position);
             return false;
         }
@@ -180,7 +212,7 @@ impl ScrobbleTracker {
 
         let threshold = scrobble_threshold_seconds(song.song_duration, cfg.scrobble_percentage);
         if self.accumulated_play_secs >= threshold {
-            self.scrobbled = true;
+            self.scrobble_in_flight = true;
             true
         } else {
             false
@@ -253,24 +285,39 @@ impl ScrobblerClient {
         Self { http }
     }
 
-    pub async fn send_now_playing(&self, song: &SongInfo, cfg: &ScrobblerConfig) {
+    pub async fn send_now_playing(&self, song: &SongInfo, cfg: &ScrobblerConfig) -> bool {
         if !should_scrobble_media(song, cfg) {
-            return;
+            return false;
         }
+        let mut attempted = false;
+        let mut any_ok = false;
         if cfg.scrobblers.lastfm.enabled
             && let Some(sk) = &cfg.scrobblers.lastfm.session_key
             && !sk.trim().is_empty()
         {
-            self.lastfm_call("track.updateNowPlaying", song, &cfg.scrobblers.lastfm, sk, None)
+            attempted = true;
+            let (ok, _) = self
+                .lastfm_call("track.updateNowPlaying", song, &cfg.scrobblers.lastfm, sk, None)
                 .await;
+            any_ok |= ok;
         }
         if cfg.scrobblers.listenbrainz.enabled
             && let Some(token) = &cfg.scrobblers.listenbrainz.token
             && !token.trim().is_empty()
         {
-            self.listenbrainz_submit("playing_now", song, &cfg.scrobblers.listenbrainz.api_root, token, None)
+            attempted = true;
+            let (ok, _) = self
+                .listenbrainz_submit(
+                    "playing_now",
+                    song,
+                    &cfg.scrobblers.listenbrainz.api_root,
+                    token,
+                    None,
+                )
                 .await;
+            any_ok |= ok;
         }
+        attempted && any_ok
     }
 
     pub async fn send_scrobble(&self, song: &SongInfo, cfg: &ScrobblerConfig) -> Option<(bool, String)> {
@@ -620,6 +667,11 @@ mod tests {
         tracker.on_track_changed("v1");
         assert!(tracker.mark_now_playing_needed());
         assert!(!tracker.mark_now_playing_needed());
+        let play_gen = tracker.play_generation();
+        tracker.confirm_now_playing(play_gen, false);
+        assert!(tracker.mark_now_playing_needed());
+        tracker.confirm_now_playing(play_gen, true);
+        assert!(!tracker.mark_now_playing_needed());
 
         let mut triggered = 0;
         for t in (0..=60).step_by(2) {
@@ -649,7 +701,10 @@ mod tests {
         tracker.on_track_changed("v_loop");
 
         for t in (0..=98).step_by(2) {
-            tracker.on_position(t as f64, &song, &cfg);
+            if tracker.on_position(t as f64, &song, &cfg) {
+                let play_gen = tracker.play_generation();
+                tracker.confirm_scrobble(play_gen, true);
+            }
         }
         // Loop back to 0.5s after 98s (RepeatMode::One)
         let mut second_play_scrobbled = false;
@@ -659,6 +714,18 @@ mod tests {
             }
         }
         assert!(second_play_scrobbled);
+    }
+
+    #[test]
+    fn stale_confirm_after_track_change_is_ignored() {
+        let mut tracker = ScrobbleTracker::default();
+        tracker.on_track_changed_with_meta("v1", "One", "A");
+        assert!(tracker.mark_now_playing_needed());
+        let stale = tracker.play_generation();
+        tracker.on_track_changed_with_meta("v2", "Two", "B");
+        tracker.confirm_now_playing(stale, true);
+        tracker.confirm_scrobble(stale, true);
+        assert!(tracker.mark_now_playing_needed());
     }
 
     #[test]

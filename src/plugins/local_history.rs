@@ -179,6 +179,11 @@ impl HistoryStore {
             }
             None => VecDeque::new(),
         };
+        let mut entries = entries;
+        const HARD_CAP: usize = 10_000;
+        while entries.len() > HARD_CAP {
+            entries.pop_back();
+        }
         Self {
             path,
             entries,

@@ -850,6 +850,7 @@ async fn ws_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &state)?;
+    let auth_headers = headers.clone();
     let permit = ws_permits
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
@@ -857,7 +858,9 @@ async fn ws_handler(
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| handle_ws(socket, state, permit, headless.0, shutdown_rx)))
+        .on_upgrade(move |socket| {
+            handle_ws(socket, state, permit, headless.0, shutdown_rx, auth_headers)
+        }))
 }
 
 async fn handle_ws(
@@ -866,6 +869,7 @@ async fn handle_ws(
     _permit: tokio::sync::OwnedSemaphorePermit,
     headless: bool,
     mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    auth_headers: HeaderMap,
 ) {
     let snap = state.player.snapshot().await;
     if let Ok(initial) = serde_json::to_string(&serde_json::json!({
@@ -953,6 +957,18 @@ async fn handle_ws(
                                     socket.send(Message::Text(err.to_string().into())),
                                 ).await;
                                 continue;
+                            }
+                            if check_auth(&auth_headers, &state).is_err() {
+                                let err = serde_json::json!({ "type": "ERROR", "status": 401, "message": "unauthorized" });
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    socket.send(Message::Text(err.to_string().into())),
+                                ).await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(250),
+                                    socket.send(Message::Close(None)),
+                                ).await;
+                                break;
                             }
                             let status = dispatch_cmd(&state, cmd, headless);
                             if status != StatusCode::NO_CONTENT {

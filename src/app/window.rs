@@ -120,13 +120,41 @@ const ALLOWED_IN_APP_HOSTS: &[&str] = &[
     "youtube.com",
 ];
 
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower == "::1" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return ip.is_loopback()
+            || ip.is_unspecified()
+            || match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_private() || v4.is_link_local() || v4.is_broadcast()
+                }
+                std::net::IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+            };
+    }
+    false
+}
+
 pub fn is_safe_external_url(raw_url: &str) -> bool {
-    Url::parse(raw_url).is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
+    Url::parse(raw_url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str()
+                .is_some_and(|h| !is_private_or_loopback_host(h))
+    })
 }
 
 pub fn is_allowed_in_app_url(raw_url: &str, allow_local_and_about: bool) -> bool {
-    if raw_url.starts_with("blob:") {
-        return true;
+    if let Some(rest) = raw_url.strip_prefix("blob:") {
+        return Url::parse(rest).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
+        });
     }
     if allow_local_and_about
         && (raw_url.starts_with("about:") || raw_url.starts_with("data:"))
@@ -157,6 +185,9 @@ pub fn is_allowed_in_app_url(raw_url: &str, allow_local_and_about: bool) -> bool
 pub fn is_ytm_url(raw_url: &str) -> bool {
     Url::parse(raw_url).is_ok_and(|u| {
         u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && matches!(u.port(), None | Some(443))
             && u.host_str()
                 .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
     })
@@ -722,7 +753,7 @@ pub fn run(args: CliArgs) -> i32 {
     let startup_url = cfg.effective_startup_url_validated(args.url.as_deref(), allow_local_and_about);
 
     let wake_bridge = Arc::new(std::sync::Mutex::new(WakeBridge::default()));
-    let mut instance_guard = if !args.smoke_test && !args.api_only {
+    let mut instance_guard = if !args.smoke_test {
         let wb = Arc::clone(&wake_bridge);
         match single_instance::acquire_or_forward(
             config_store.config_dir(),
@@ -736,14 +767,28 @@ pub fn run(args: CliArgs) -> i32 {
                 }
             },
         ) {
-            InstanceAcquisition::Primary(guard) => Some(guard),
+            InstanceAcquisition::Primary(guard) => {
+                if !guard.is_listening() {
+                    error!("Single-instance wake listener failed to start");
+                    return 1;
+                }
+                Some(guard)
+            }
             InstanceAcquisition::SecondaryForwarded => {
+                if args.api_only {
+                    error!("RipePear is already running for this profile; --api-only refused");
+                    return 1;
+                }
                 info!("Forwarded launch to existing RipePear instance");
                 return 0;
             }
             InstanceAcquisition::SecondaryForwardFailed => {
                 warn!("Existing RipePear instance is already running, but wake forwarding failed");
-                return 0;
+                return 1;
+            }
+            InstanceAcquisition::Failed => {
+                error!("Failed to acquire single-instance lock");
+                return 1;
             }
         }
     } else {
@@ -1056,6 +1101,15 @@ pub fn run(args: CliArgs) -> i32 {
     let ipc_proxy = proxy.clone();
     wv_builder = wv_builder.with_ipc_handler(move |req| {
         if is_allowed_ipc_origin_fast(req.uri(), allow_local_and_about) {
+            const MAX_IPC_BYTES: usize = 256 * 1024;
+            if req.body().len() > MAX_IPC_BYTES {
+                warn!(
+                    "Dropped oversized IPC message ({} bytes) from {}",
+                    req.body().len(),
+                    req.uri()
+                );
+                return;
+            }
             let _ = ipc_proxy.send_event(UserEvent::IpcRaw(req.body().clone()));
         } else {
             warn!("Blocked IPC message from untrusted origin: {}", req.uri());
@@ -1745,7 +1799,11 @@ pub fn run(args: CliArgs) -> i32 {
                         }
                         if let Some(path) = path_opt {
                             let p = path.to_string_lossy().into_owned();
-                            if !crate::security::is_unc_or_traversal_path(&p) {
+                            let is_css = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("css"));
+                            if is_css && !crate::security::is_unc_or_traversal_path(&p) {
                                 config_store.update(|c| {
                                     if !c.options.themes.contains(&p) {
                                         c.options.themes.push(p);
@@ -2750,7 +2808,9 @@ fn apply_runtime_options(
 
     match key {
         "alwaysOnTop" => window.set_always_on_top(cfg.options.always_on_top),
-        "startAtLogin" => autostart::set_start_at_login(cfg.options.start_at_login),
+        "startAtLogin" => {
+            autostart::set_start_at_login(cfg.options.start_at_login, Some(config_store.config_dir()))
+        }
         "hideMenu" => menu_bar.set_visible(window, !cfg.options.hide_menu),
         "customWindowTitle" => {
             window.set_title(&base_window_title(&cfg));
@@ -3318,8 +3378,13 @@ mod tests {
         assert!(is_allowed_in_app_url("about:blank", true));
         assert!(!is_allowed_in_app_url("https://evil.example", true));
         assert!(is_safe_external_url("https://github.com/YaPrivetik/RipePear"));
+        assert!(!is_safe_external_url("http://github.com/YaPrivetik/RipePear"));
+        assert!(!is_safe_external_url("https://127.0.0.1:26538/"));
+        assert!(!is_safe_external_url("https://192.168.0.1/"));
         assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(is_allowed_in_app_url("blob:https://music.youtube.com/abc", false));
+        assert!(!is_allowed_in_app_url("blob:https://evil.example/abc", false));
         assert!(is_allowed_ipc_origin("https://music.youtube.com/watch?v=123", false));
         assert!(!is_allowed_ipc_origin("https://music.youtube.com.evil.example/frame", false));
         assert!(!is_allowed_ipc_origin("http://127.0.0.1.evil.example/", true));

@@ -42,6 +42,46 @@ pub fn is_valid_video_id(id: &str) -> bool {
     crate::security::is_valid_video_id(id)
 }
 
+fn resolve_yt_dlp_binary() -> Result<PathBuf, String> {
+    let names: &[&str] = if cfg!(windows) {
+        &["yt-dlp.exe", "yt-dlp"]
+    } else {
+        &["yt-dlp"]
+    };
+    let cwd = std::env::current_dir().ok();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            if cwd.as_ref().is_some_and(|c| c == &dir) {
+                continue;
+            }
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err("yt-dlp not found on PATH. Install yt-dlp and ffmpeg (e.g. winget install yt-dlp.yt-dlp Gyan.FFmpeg).".to_string())
+}
+
+async fn kill_download_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut killer = tokio::process::Command::new("taskkill");
+        killer
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = killer.status().await;
+    }
+    let _ = child.kill().await;
+}
+
 fn trim_and_guard_stem(raw: &str) -> String {
     let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '.');
     let no_dash = trimmed.trim_start_matches(['-', ' ', '.']);
@@ -245,7 +285,8 @@ where
         _ => "0",
     };
 
-    let mut cmd = tokio::process::Command::new("yt-dlp");
+    let yt_dlp = resolve_yt_dlp_binary()?;
+    let mut cmd = tokio::process::Command::new(yt_dlp);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
@@ -316,7 +357,7 @@ where
     let status = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                let _ = child.kill().await;
+                kill_download_tree(&mut child).await;
                 stderr_task.abort();
                 let _ = child.wait().await;
                 return Err("yt-dlp timed out after 10 minutes".to_string());
@@ -324,7 +365,7 @@ where
             res = cancel_rx.changed(), if cancel_open => {
                 match res {
                     Ok(()) if *cancel_rx.borrow() => {
-                        let _ = child.kill().await;
+                        kill_download_tree(&mut child).await;
                         stderr_task.abort();
                         let _ = child.wait().await;
                         return Err("Download cancelled".to_string());

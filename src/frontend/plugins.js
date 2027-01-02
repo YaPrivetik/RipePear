@@ -883,7 +883,7 @@
       const art = document.createElement("img");
       art.id = "pear-pip-art";
       art.className = "pear-pip-art";
-      art.alt = "Album art";
+      art.alt = L("Обложка альбома", "Album art");
       art.onerror = () => { art.style.opacity = "0"; };
       art.onload = () => { art.style.opacity = "1"; };
       bg.appendChild(art);
@@ -966,6 +966,12 @@
       seek.max = "100";
       seek.value = "0";
       seek.setAttribute("aria-label", L("Позиция трека", "Track position"));
+      const markSeekDrag = (dragging) => {
+        seek.dataset.dragging = dragging ? "1" : "";
+      };
+      seek.addEventListener("pointerdown", () => markSeekDrag(true));
+      seek.addEventListener("pointerup", () => markSeekDrag(false));
+      seek.addEventListener("pointercancel", () => markSeekDrag(false));
       seek.addEventListener("input", () => {
         const curV = document.querySelector("video");
         if (curV && Number.isFinite(curV.duration) && curV.duration > 0) {
@@ -1022,7 +1028,7 @@
     const seek = document.getElementById("pear-pip-seek");
     const curEl = document.getElementById("pear-pip-cur");
     const durEl = document.getElementById("pear-pip-dur");
-    if (v && seek && Number.isFinite(v.duration) && v.duration > 0) {
+    if (v && seek && seek.dataset.dragging !== "1" && Number.isFinite(v.duration) && v.duration > 0) {
       seek.value = String(Math.round(((v.currentTime || 0) / v.duration) * 100));
       if (curEl) curEl.textContent = formatShortTime(v.currentTime || 0);
       if (durEl) durEl.textContent = formatShortTime(v.duration);
@@ -1884,16 +1890,18 @@
     if (data.synced && Array.isArray(data.lines) && data.lines.length) {
       const showCodes = Boolean(pCfg("synced-lyrics").showTimeCodes);
       data.lines.forEach((line, idx) => {
-        const row = document.createElement("div");
+        const row = document.createElement("button");
+        row.type = "button";
         row.className = "pear-lyric-line";
         row.setAttribute("data-idx", String(idx));
         const mins = String(Math.floor(line.timeSecs / 60)).padStart(2, "0");
         const secs = String(Math.floor(line.timeSecs % 60)).padStart(2, "0");
         row.textContent = (showCodes ? `[${mins}:${secs}] ` : "") + (line.text || "♪");
-        row.addEventListener("click", () => {
+        const seekLyric = () => {
           const off = Number(pCfg("synced-lyrics").timingOffset || 0);
           if (runtime.ctrl) runtime.ctrl.seekTo(Math.max(0, line.timeSecs - off));
-        });
+        };
+        row.addEventListener("click", seekLyric);
         body.appendChild(row);
       });
     } else if (data.plainLyrics && pCfg("synced-lyrics").showLyricsEvenIfInexact !== false) {
@@ -2613,7 +2621,7 @@
         const pipSeek = document.getElementById("pear-pip-seek");
         const pipCur = document.getElementById("pear-pip-cur");
         const pipDur = document.getElementById("pear-pip-dur");
-        if (pipSeek && video && Number.isFinite(video.duration) && video.duration > 0) {
+        if (pipSeek && pipSeek.dataset.dragging !== "1" && video && Number.isFinite(video.duration) && video.duration > 0) {
           pipSeek.value = String(Math.round((elapsed / video.duration) * 100));
           if (pipCur) pipCur.textContent = formatShortTime(elapsed);
           if (pipDur) pipDur.textContent = formatShortTime(video.duration);
@@ -2664,7 +2672,8 @@
         }
         const now = performance.now();
         const baseRate = isEnabled("playback-speed") ? Number(pCfg("playback-speed").playbackSpeed || 1.0) : 1.0;
-        if (maxDev < 2) {
+        const scaledDev = maxDev / Math.max(video.volume || 0, 0.05);
+        if (scaledDev < 2) {
           if (!runtime.silenceSinceMs) runtime.silenceSinceMs = now;
           if (now - runtime.silenceSinceMs >= 350) {
             runtime.silenceSkipping = true;

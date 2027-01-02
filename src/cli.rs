@@ -33,6 +33,28 @@ impl Default for CliArgs {
     }
 }
 
+fn has_cli_url_scheme(arg: &str) -> bool {
+    ["http://", "https://", "youtubemusic://"]
+        .iter()
+        .any(|scheme| {
+            arg.get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        })
+}
+
+fn is_cli_startup_url(arg: &str) -> bool {
+    has_cli_url_scheme(arg) || arg.eq_ignore_ascii_case("about:blank")
+}
+
+fn split_long_flag(arg: &str) -> Option<(&str, &str)> {
+    let rest = arg.strip_prefix("--")?;
+    let (name, value) = rest.split_once('=')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, value))
+}
+
 impl CliArgs {
     pub fn parse_from_os<I, S>(iter: I) -> Result<Self, String>
     where
@@ -45,6 +67,43 @@ impl CliArgs {
 
         while let Some(raw_os) = it.next() {
             let arg = raw_os.to_string_lossy();
+            if let Some((name, value)) = split_long_flag(arg.as_ref()) {
+                match name {
+                    "url" => {
+                        if value.is_empty() {
+                            return Err("--url requires a value".to_string());
+                        }
+                        args.url = Some(value.to_string());
+                    }
+                    "config-dir" => {
+                        if value.is_empty() {
+                            return Err("--config-dir requires a path".to_string());
+                        }
+                        args.config_dir = Some(PathBuf::from(value));
+                    }
+                    "mcp-url" => {
+                        if value.is_empty() {
+                            return Err("--mcp-url requires a URL".to_string());
+                        }
+                        args.mcp_url = Some(value.to_string());
+                    }
+                    "mcp-token" => {
+                        if value.is_empty() {
+                            return Err("--mcp-token requires a bearer token".to_string());
+                        }
+                        args.mcp_token = Some(value.to_string());
+                    }
+                    "smoke-timeout" => {
+                        let secs = value
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid --smoke-timeout: {value}"))?;
+                        args.smoke_timeout_secs = secs.max(3);
+                    }
+                    _ => return Err(format!("unknown flag: --{name}={value}")),
+                }
+                continue;
+            }
+
             match arg.as_ref() {
                 "-h" | "--help" => args.help = true,
                 "-v" | "--version" => args.version = true,
@@ -56,44 +115,62 @@ impl CliArgs {
                     let val = it
                         .next()
                         .ok_or_else(|| "--mcp-url requires a URL".to_string())?;
-                    args.mcp_url = Some(val.to_string_lossy().into_owned());
+                    let raw = val.to_string_lossy();
+                    if raw.starts_with('-') {
+                        return Err("--mcp-url requires a URL".to_string());
+                    }
+                    args.mcp_url = Some(raw.into_owned());
                 }
                 "--mcp-token" => {
                     let val = it
                         .next()
                         .ok_or_else(|| "--mcp-token requires a bearer token".to_string())?;
-                    args.mcp_token = Some(val.to_string_lossy().into_owned());
+                    let raw = val.to_string_lossy();
+                    if raw.starts_with('-') {
+                        return Err("--mcp-token requires a bearer token".to_string());
+                    }
+                    args.mcp_token = Some(raw.into_owned());
                 }
                 "--url" => {
                     let val = it.next().ok_or_else(|| "--url requires a value".to_string())?;
-                    args.url = Some(val.to_string_lossy().into_owned());
+                    let raw = val.to_string_lossy();
+                    if raw.starts_with('-') && !is_cli_startup_url(raw.as_ref()) {
+                        return Err("--url requires a value".to_string());
+                    }
+                    args.url = Some(raw.into_owned());
                 }
                 "--config-dir" => {
                     let val = it
                         .next()
                         .ok_or_else(|| "--config-dir requires a path".to_string())?;
-                    args.config_dir = Some(PathBuf::from(val));
+                    let raw = val.to_string_lossy();
+                    if raw.starts_with('-') {
+                        return Err("--config-dir requires a path".to_string());
+                    }
+                    args.config_dir = Some(PathBuf::from(raw.as_ref()));
                 }
                 "--smoke-timeout" => {
                     let val = it
                         .next()
                         .ok_or_else(|| "--smoke-timeout requires seconds".to_string())?;
                     let s = val.to_string_lossy();
+                    if s.starts_with('-') {
+                        return Err("--smoke-timeout requires seconds".to_string());
+                    }
                     let secs = s
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --smoke-timeout: {s}"))?;
                     args.smoke_timeout_secs = secs.max(3);
                 }
-                other if other.starts_with("http://")
-                    || other.starts_with("https://")
-                    || other.starts_with("youtubemusic://") =>
-                {
+                other if is_cli_startup_url(other) => {
                     args.url = Some(other.to_string());
                 }
                 other if other.starts_with('-') => {
                     return Err(format!("unknown flag: {other}"));
                 }
-                _ => {}
+                other => {
+                    return Err(format!("unexpected argument: {other}"));
+                }
             }
         }
         Ok(args)
@@ -153,6 +230,78 @@ mod tests {
     fn cli_rejects_unknown_flag() {
         let err = CliArgs::parse_from(["ripepear", "--bogus"]).unwrap_err();
         assert!(err.contains("unknown flag"));
+    }
+
+    #[test]
+    fn cli_accepts_mixed_case_positional_url_schemes() {
+        for raw in [
+            "YouTubeMusic://watch?v=dQw4w9WgXcQ",
+            "YOUTUBEMUSIC://watch?v=dQw4w9WgXcQ",
+            "HTTPS://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "HTTP://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            let parsed = CliArgs::parse_from(["ripepear", raw]).unwrap();
+            assert_eq!(
+                parsed.url.as_deref(),
+                Some(raw),
+                "dropped positional URL {raw}"
+            );
+        }
+        assert!(
+            CliArgs::parse_from(["ripepear", "YouTubeMusic:/watch?v=dQw4w9WgXcQ"])
+                .unwrap_err()
+                .contains("unexpected argument")
+        );
+        assert!(
+            CliArgs::parse_from(["ripepear", "javascript:alert(1)"])
+                .unwrap_err()
+                .contains("unexpected argument")
+        );
+        let utf =
+            CliArgs::parse_from(["ripepear", "HTTPS://music.youtube.com/watch?v=пример"]).unwrap();
+        assert_eq!(
+            utf.url.as_deref(),
+            Some("HTTPS://music.youtube.com/watch?v=пример")
+        );
+        let parsed = CliArgs::parse_from([
+            "ripepear",
+            "--smoke-test",
+            "YouTubeMusic://watch?v=dQw4w9WgXcQ",
+        ])
+        .unwrap();
+        assert!(parsed.smoke_test);
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("YouTubeMusic://watch?v=dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            crate::config::normalize_ytm_url(parsed.url.as_deref().unwrap()),
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn cli_accepts_equals_forms_and_rejects_flag_as_value() {
+        let parsed = CliArgs::parse_from([
+            "ripepear",
+            "--url=https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "--config-dir=C:/tmp/pear",
+            "--smoke-timeout=12",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+        assert_eq!(parsed.config_dir.unwrap(), PathBuf::from("C:/tmp/pear"));
+        assert_eq!(parsed.smoke_timeout_secs, 12);
+
+        let err = CliArgs::parse_from(["ripepear", "--url", "--help"]).unwrap_err();
+        assert!(err.contains("--url requires a value"));
+        let err = CliArgs::parse_from(["ripepear", "library"]).unwrap_err();
+        assert!(err.contains("unexpected argument"));
+        let about = CliArgs::parse_from(["ripepear", "--smoke-test", "about:blank"]).unwrap();
+        assert_eq!(about.url.as_deref(), Some("about:blank"));
     }
 
     #[test]

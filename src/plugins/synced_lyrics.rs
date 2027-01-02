@@ -245,8 +245,12 @@ fn has_lyrics(res: &LyricsResult) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn has_synced_lyrics(res: &LyricsResult) -> bool {
+    res.synced && !res.lines.is_empty()
+}
+
 fn has_acceptable_lyrics(res: &LyricsResult, allow_plain: bool) -> bool {
-    (res.synced && !res.lines.is_empty())
+    has_synced_lyrics(res)
         || (allow_plain
             && res
                 .plain_lyrics
@@ -309,7 +313,6 @@ impl LyricsClient {
             return Ok(copy);
         }
 
-        let mut had_network_error = false;
         let result = match source_norm {
             "lrclib" => self
                 .fetch_from_lrclib(video_id, title, artist, album, duration, cfg)
@@ -317,47 +320,128 @@ impl LyricsClient {
             "netease" => self.fetch_from_netease(video_id, title, artist).await?,
             "lyrics_ovh" => self.fetch_from_lyrics_ovh(video_id, title, artist).await?,
             _ => {
-                // Auto mode: LRCLIB -> NetEase -> Lyrics.ovh (if plain fallback enabled)
+                // Auto mode prefers synced lyrics: LRCLIB -> NetEase -> Lyrics.ovh.
+                // Plain text is kept only as a last resort when later sources miss.
+                let mut plain_fallback: Option<LyricsResult> = None;
                 match self
                     .fetch_from_lrclib(video_id, title, artist, album, duration, cfg)
                     .await
                 {
-                    Ok(res) if has_acceptable_lyrics(&res, cfg.show_lyrics_even_if_inexact) => res,
-                    lrclib_miss => {
-                        if lrclib_miss.is_err() {
-                            had_network_error = true;
+                    Ok(res) if has_synced_lyrics(&res) => res,
+                    Ok(res) => {
+                        if cfg.show_lyrics_even_if_inexact
+                            && has_acceptable_lyrics(&res, true)
+                        {
+                            plain_fallback = Some(res);
                         }
                         match self.fetch_from_netease(video_id, title, artist).await {
-                            Ok(res) if has_acceptable_lyrics(&res, cfg.show_lyrics_even_if_inexact) => res,
-                            Ok(_) => {
+                            Ok(res) if has_synced_lyrics(&res) => res,
+                            Ok(res) => {
+                                if plain_fallback.is_none()
+                                    && cfg.show_lyrics_even_if_inexact
+                                    && has_acceptable_lyrics(&res, true)
+                                {
+                                    plain_fallback = Some(res);
+                                }
                                 if cfg.show_lyrics_even_if_inexact {
                                     match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
                                         Ok(res) if has_lyrics(&res) => res,
-                                        Ok(empty) => empty,
+                                        Ok(_) => plain_fallback.unwrap_or(LyricsResult {
+                                            video_id: video_id.to_string(),
+                                            synced: false,
+                                            lines: Vec::new(),
+                                            plain_lyrics: None,
+                                            source: None,
+                                        }),
                                         Err(e) => {
                                             warn!("Lyrics.ovh fallback failed: {}", e);
-                                            had_network_error = true;
-                                            LyricsResult {
+                                            plain_fallback.unwrap_or(LyricsResult {
                                                 video_id: video_id.to_string(),
                                                 synced: false,
                                                 lines: Vec::new(),
                                                 plain_lyrics: None,
                                                 source: None,
-                                            }
+                                            })
                                         }
                                     }
                                 } else {
-                                    LyricsResult {
+                                    plain_fallback.unwrap_or(LyricsResult {
                                         video_id: video_id.to_string(),
                                         synced: false,
                                         lines: Vec::new(),
                                         plain_lyrics: None,
                                         source: None,
-                                    }
+                                    })
                                 }
                             }
                             Err(e) => {
-                                had_network_error = true;
+                                if cfg.show_lyrics_even_if_inexact {
+                                    match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
+                                        Ok(res) if has_lyrics(&res) => res,
+                                        Ok(_) => plain_fallback.unwrap_or(LyricsResult {
+                                            video_id: video_id.to_string(),
+                                            synced: false,
+                                            lines: Vec::new(),
+                                            plain_lyrics: None,
+                                            source: None,
+                                        }),
+                                        Err(_) => {
+                                            if let Some(plain) = plain_fallback {
+                                                plain
+                                            } else {
+                                                return Err(e);
+                                            }
+                                        }
+                                    }
+                                } else if let Some(plain) = plain_fallback {
+                                    plain
+                                } else {
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        match self.fetch_from_netease(video_id, title, artist).await {
+                            Ok(res) if has_synced_lyrics(&res) => res,
+                            Ok(res) => {
+                                if cfg.show_lyrics_even_if_inexact
+                                    && has_acceptable_lyrics(&res, true)
+                                {
+                                    plain_fallback = Some(res);
+                                }
+                                if cfg.show_lyrics_even_if_inexact {
+                                    match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
+                                        Ok(res) if has_lyrics(&res) => res,
+                                        Ok(_) => plain_fallback.unwrap_or(LyricsResult {
+                                            video_id: video_id.to_string(),
+                                            synced: false,
+                                            lines: Vec::new(),
+                                            plain_lyrics: None,
+                                            source: None,
+                                        }),
+                                        Err(e) => {
+                                            warn!("Lyrics.ovh fallback failed: {}", e);
+                                            plain_fallback.unwrap_or(LyricsResult {
+                                                video_id: video_id.to_string(),
+                                                synced: false,
+                                                lines: Vec::new(),
+                                                plain_lyrics: None,
+                                                source: None,
+                                            })
+                                        }
+                                    }
+                                } else {
+                                    plain_fallback.unwrap_or(LyricsResult {
+                                        video_id: video_id.to_string(),
+                                        synced: false,
+                                        lines: Vec::new(),
+                                        plain_lyrics: None,
+                                        source: None,
+                                    })
+                                }
+                            }
+                            Err(e) => {
                                 if cfg.show_lyrics_even_if_inexact {
                                     match self.fetch_from_lyrics_ovh(video_id, title, artist).await {
                                         Ok(res) if has_lyrics(&res) => res,
@@ -386,8 +470,9 @@ impl LyricsClient {
             result
         };
 
-        // Never cache transient empty results caused by upstream network errors.
-        if has_lyrics(&result) || !had_network_error {
+        // Cache only successful lyric payloads. Empty misses stay uncached so a later
+        // lookup can pick up newly published lyrics.
+        if has_lyrics(&result) {
             let mut guard = self.cache.write().await;
             if guard.len() >= 128 {
                 guard.clear();

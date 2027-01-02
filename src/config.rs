@@ -152,13 +152,28 @@ impl AppConfig {
     }
 
     /// Reads typed plugin configuration merged with `T::default()` for missing fields.
+    /// Invalid individual fields are skipped so one bad value cannot reset `enabled`.
     pub fn plugin_config<T>(&self, plugin_id: &str) -> T
     where
         T: Default + Serialize + DeserializeOwned,
     {
         let mut base = serde_json::to_value(T::default()).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(existing) = self.plugins.get(plugin_id) {
-            merge_json(&mut base, existing);
+            let mut merged = base.clone();
+            merge_json(&mut merged, existing);
+            if serde_json::from_value::<T>(merged.clone()).is_ok() {
+                base = merged;
+            } else if let Some(obj) = existing.as_object() {
+                for (k, v) in obj {
+                    let mut trial = base.clone();
+                    if let Some(map) = trial.as_object_mut() {
+                        map.insert(k.clone(), v.clone());
+                    }
+                    if serde_json::from_value::<T>(trial.clone()).is_ok() {
+                        base = trial;
+                    }
+                }
+            }
         }
         serde_json::from_value(base).unwrap_or_default()
     }
@@ -220,9 +235,13 @@ impl AppConfig {
         }
         if !self.options.starting_page.trim().is_empty() {
             let page = self.options.starting_page.trim();
-            if page.starts_with("http://") || page.starts_with("https://") {
-                if is_valid_ytm_url(page) {
-                    return page.to_string();
+            let lower = page.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                let normalized = url::Url::parse(page)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| normalize_ytm_url(page));
+                if is_valid_ytm_url(&normalized) {
+                    return normalized;
                 }
             } else {
                 let slash = if page.starts_with('/') { "" } else { "/" };
@@ -235,21 +254,26 @@ impl AppConfig {
         DEFAULT_YTM_URL.to_string()
     }
 
-    fn transform_secret_fields(&mut self, f: fn(&str) -> String, encrypt_only_authed_proxy: bool) {
-        let transform_proxy = |raw: &mut String| {
+    fn transform_secret_fields(
+        &mut self,
+        f: fn(&str) -> Result<String, &'static str>,
+        encrypt_only_authed_proxy: bool,
+    ) -> Result<(), &'static str> {
+        let transform_proxy = |raw: &mut String| -> Result<(), &'static str> {
             if raw.is_empty() {
-                return;
+                return Ok(());
             }
             if encrypt_only_authed_proxy {
                 let (_, had_auth) = crate::security::redact_proxy_url(raw);
                 if had_auth {
-                    *raw = f(raw);
+                    *raw = f(raw)?;
                 }
             } else {
-                *raw = f(raw);
+                *raw = f(raw)?;
             }
+            Ok(())
         };
-        transform_proxy(&mut self.options.proxy);
+        transform_proxy(&mut self.options.proxy)?;
 
         if let Some(obj) = self
             .plugins
@@ -258,7 +282,7 @@ impl AppConfig {
             && let Some(raw) = obj.get("proxy").and_then(|v| v.as_str()).map(str::to_string)
         {
             let mut updated = raw;
-            transform_proxy(&mut updated);
+            transform_proxy(&mut updated)?;
             obj.insert("proxy".to_string(), serde_json::Value::String(updated));
         }
         for plugin_id in ["api-server", "mcp-server"] {
@@ -266,7 +290,7 @@ impl AppConfig {
                 && let Some(raw) = obj.get("secret").and_then(|v| v.as_str()).map(str::to_string)
                 && !raw.is_empty()
             {
-                obj.insert("secret".to_string(), serde_json::Value::String(f(&raw)));
+                obj.insert("secret".to_string(), serde_json::Value::String(f(&raw)?));
             }
         }
         if let Some(scrobblers) = self
@@ -281,7 +305,7 @@ impl AppConfig {
                     if let Some(raw) = lfm.get(key).and_then(|v| v.as_str()).map(str::to_string)
                         && !raw.is_empty()
                     {
-                        lfm.insert(key.to_string(), serde_json::Value::String(f(&raw)));
+                        lfm.insert(key.to_string(), serde_json::Value::String(f(&raw)?));
                     }
                 }
             }
@@ -291,9 +315,10 @@ impl AppConfig {
                 && let Some(raw) = lb.get("token").and_then(|v| v.as_str()).map(str::to_string)
                 && !raw.is_empty()
             {
-                lb.insert("token".to_string(), serde_json::Value::String(f(&raw)));
+                lb.insert("token".to_string(), serde_json::Value::String(f(&raw)?));
             }
         }
+        Ok(())
     }
 
     fn get_secret_field(&self, key: &str) -> Option<String> {
@@ -929,7 +954,9 @@ impl ConfigStore {
             e.into_inner()
         });
         let mut snapshot = self.get();
-        snapshot.transform_secret_fields(crate::security::protect_secret_at_rest, true);
+        snapshot
+            .transform_secret_fields(crate::security::try_protect_secret_at_rest, true)
+            .map_err(|e| std::io::Error::other(format!("refusing to persist plaintext secrets: {e}")))?;
         {
             let mut preserved = self
                 .preserved_dpapi_blobs
@@ -1145,6 +1172,24 @@ mod tests {
 
         cfg.options.starting_page = "https://evil.example/phish".to_string();
         assert_eq!(cfg.effective_startup_url(None), "https://music.youtube.com/watch?v=abc");
+
+        cfg.options.starting_page = "HTTPS://music.youtube.com/library".to_string();
+        assert_eq!(
+            cfg.effective_startup_url(None),
+            "https://music.youtube.com/library"
+        );
+    }
+
+    #[test]
+    fn plugin_config_keeps_enabled_when_one_field_has_wrong_type() {
+        let mut cfg = AppConfig::default();
+        cfg.plugins.insert(
+            "api-server".to_string(),
+            serde_json::json!({ "enabled": true, "port": "26538" }),
+        );
+        let api: crate::plugins::api_server::ApiServerConfig = cfg.plugin_config("api-server");
+        assert!(api.enabled);
+        assert!(cfg.is_plugin_enabled("api-server"));
     }
 
     #[test]
