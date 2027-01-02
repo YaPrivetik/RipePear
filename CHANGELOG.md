@@ -2,6 +2,14 @@
 
 All notable changes to **RipePear** (formerly `pear-desktop-rs`) are documented in this file.
 
+## [0.6.2] - 2027-01-02
+
+### Fixed
+- **Mini-player seek drag**: `renderMiniPlayerOverlay()` no longer treats an in-progress drag as a missing duration and snaps the slider back to `00:00`.
+
+### Verification
+- `cargo clippy --all-targets -- -D warnings` (default + `devtools`), 3-matrix `cargo test` (`86` lib + `5` api + `5` chaos + `3` mcp + `4` plugins + `14` security), `cargo build --release`, live QA `53/53`, Node VM volume/seek `7/7`, and `--smoke-test --url about:blank` (`passed: true`, 51 plugins).
+
 ## [0.6.1] - 2027-01-02
 
 ### Fixed

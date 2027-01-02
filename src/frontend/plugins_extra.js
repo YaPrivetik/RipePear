@@ -434,14 +434,16 @@
       const seekEl = document.getElementById("pear-mini-seek");
       const curEl = document.getElementById("pear-mini-cur");
       const durEl = document.getElementById("pear-mini-dur");
-      if (seekEl && seekEl.dataset.dragging !== "1" && Number.isFinite(v.duration) && v.duration > 0) {
-        seekEl.value = String(Math.round(((v.currentTime || 0) / v.duration) * 100));
-        if (curEl) curEl.textContent = formatTime(v.currentTime || 0);
-        if (durEl) durEl.textContent = formatTime(v.duration);
-      } else {
-        if (seekEl) seekEl.value = "0";
-        if (curEl) curEl.textContent = "00:00";
-        if (durEl) durEl.textContent = "00:00";
+      if (!(seekEl && seekEl.dataset.dragging === "1")) {
+        if (seekEl && Number.isFinite(v.duration) && v.duration > 0) {
+          seekEl.value = String(Math.round(((v.currentTime || 0) / v.duration) * 100));
+          if (curEl) curEl.textContent = formatTime(v.currentTime || 0);
+          if (durEl) durEl.textContent = formatTime(v.duration);
+        } else {
+          if (seekEl) seekEl.value = "0";
+          if (curEl) curEl.textContent = "00:00";
+          if (durEl) durEl.textContent = "00:00";
+        }
       }
     }
   }

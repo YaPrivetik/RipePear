@@ -697,6 +697,7 @@ fn frontend_backend_security_and_schema_contracts() {
     assert!(bridge.contains("getVideoId()"));
     assert!(plugins.contains("scaledDev"));
     assert!(plugins_extra.contains("dataset.dragging"));
+    assert!(plugins_extra.contains("seekEl.dataset.dragging === \"1\""));
     assert!(plugins.contains("setPointerCapture"));
     assert!(plugins_extra.contains("setPointerCapture"));
     assert!(bridge.contains("__PEAR_LAST_CURVED_VOL__"));

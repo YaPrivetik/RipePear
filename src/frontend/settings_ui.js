@@ -2143,7 +2143,7 @@
     const info = el("div", "pear-card-info");
     info.appendChild(el("div", "pear-card-title", "RipePear"));
     info.appendChild(el("div", "pear-card-desc", L("Нативный клиент YouTube Music на tao, wry (WebView2), Tokio и Axum.", "Native tao, wry (WebView2), Tokio, and Axum client for YouTube Music.")));
-    info.appendChild(el("div", "pear-card-desc", L("Версия: ", "Version: ") + ((state.bootstrap && state.bootstrap.version) || "0.6.1")));
+    info.appendChild(el("div", "pear-card-desc", L("Версия: ", "Version: ") + ((state.bootstrap && state.bootstrap.version) || "0.6.2")));
     const st = state.ctrl && state.ctrl.getState ? state.ctrl.getState() : null;
     if (st && st.currentSong) {
       info.appendChild(el("div", "pear-card-desc", L("Текущий трек: ", "Current track: ") + st.currentSong.title + " - " + st.currentSong.artist));
@@ -2471,7 +2471,7 @@
     brand.appendChild(createBrandLogoSvg("pear-brand-icon"));
     const brandText = el("div", "pear-brand-text");
     brandText.appendChild(el("span", "pear-brand-name", "RipePear"));
-    brandText.appendChild(el("span", "pear-brand-ver", "v" + ((state.bootstrap && state.bootstrap.version) || "0.6.1")));
+    brandText.appendChild(el("span", "pear-brand-ver", "v" + ((state.bootstrap && state.bootstrap.version) || "0.6.2")));
     brand.appendChild(brandText);
     rail.appendChild(brand);
 

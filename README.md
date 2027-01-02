@@ -7,7 +7,7 @@
 
 Native Rust YouTube Music desktop client inspired by [pear-devs/pear-desktop](https://github.com/pear-devs/pear-desktop): built on native OS WebViews (`tao` + `wry`) with 51 built-in plugins, 4 built-in CSS themes (`OLED Obsidian`, `Warm Vinyl`, `Nordic Slate`, `Daylight Paper`), full Russian/English UI localization, a frameless resizable Mini-Player, native always-on-top Picture-in-Picture, an async HTTP/WebSocket remote control API, a Model Context Protocol (MCP) server for AI agents, Discord Rich Presence, Last.fm/ListenBrainz scrobbling, SponsorBlock, synced lyrics, and OS media controls.
 
-> **Early Release Notice:** `RipePear` is under active development (`v0.6.1`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
+> **Early Release Notice:** `RipePear` is under active development (`v0.6.2`). If YouTube Music changes its web UI and something breaks, please [open an issue](https://github.com/YaPrivetik/RipePear/issues) with reproduction steps.
 
 ## Quick Download
 
